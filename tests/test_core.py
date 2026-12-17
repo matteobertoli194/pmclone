@@ -1,0 +1,273 @@
+"""Offline unit tests on synthetic data (no network)."""
+import numpy as np
+import pandas as pd
+import pytest
+
+from pmclone import analysis, clone, maker
+from pmclone.btc import BtcSeries
+from pmclone.features import fair_up_prob, window_features
+from pmclone.polymarket import Market, taker_fee
+
+T0 = 1_800_000_000  # a window start (multiple of 300)
+
+
+def market(winner="Up"):
+    return {T0: Market(f"btc-updown-5m-{T0}", T0, "0xc", "1", "2", winner, 0.05)}
+
+
+def trades(rows):
+    df = pd.DataFrame(rows, columns=["ts", "side", "outcome", "price", "size", "taker"])
+    df["window_ts"] = T0
+    df["usdc"] = df["price"] * df["size"]
+    return df
+
+
+# ------------------------------------------------------------------ fees & pnl
+
+def test_taker_fee_matches_polymarket_table():
+    assert taker_fee(100, 0.50) == pytest.approx(1.25)
+    assert taker_fee(100, 0.30) == pytest.approx(1.05)
+    assert taker_fee(100, 0.30) == pytest.approx(taker_fee(100, 0.70))
+
+
+def test_window_pnl_buy_and_settle():
+    t = analysis.add_fees(trades([[T0 + 10, "BUY", "Up", 0.60, 10, True]]), market("Up"))
+    w = analysis.window_pnl(t, market("Up"))
+    assert w.loc[T0, "pnl"] == pytest.approx(10 - 6 - taker_fee(10, 0.6))
+    w = analysis.window_pnl(t, market("Down"))
+    assert w.loc[T0, "pnl"] == pytest.approx(-6 - taker_fee(10, 0.6))
+
+
+def test_maker_pays_no_fee():
+    t = analysis.add_fees(trades([[T0 + 10, "BUY", "Up", 0.60, 10, False]]), market())
+    assert t["fee"].iloc[0] == 0
+
+
+def test_split_then_sell_equals_short_sell():
+    """Splitting 5 USDC and selling 5 Down must give the same PnL as selling 5 Down short."""
+    m = market("Up")
+    t = analysis.add_fees(trades([[T0 + 10, "SELL", "Down", 0.40, 5, False]]), m)
+    conv = pd.DataFrame([[T0 + 5, T0, "SPLIT", 5.0, 5.0]], columns=["ts", "window_ts", "type", "size", "usdc"])
+    with_split = analysis.window_pnl(t, m, conv)
+    without = analysis.window_pnl(t, m)
+    assert with_split.loc[T0, "pnl"] == pytest.approx(without.loc[T0, "pnl"])
+    assert with_split.loc[T0, "split_usdc"] == 5.0
+
+
+# ------------------------------------------------------------------ features
+
+def flat_btc(price=100_000.0, jump_at=None, jump=0.0):
+    base = T0 - 3600
+    arr = np.full(2 * 3600, price)
+    if jump_at is not None:
+        arr[jump_at - base:] += jump
+    arr += np.random.default_rng(0).normal(0, 1.0, len(arr))  # tiny noise so volatility > 0
+    return BtcSeries.from_array(base, arr)
+
+
+def test_fair_up_is_half_when_flat_and_high_when_up_near_close():
+    btc = flat_btc()
+    p = fair_up_prob(T0, np.array([T0 + 150]), btc, btc.mean_range(T0 - 60, T0), np.array([1.0]))
+    assert 0.3 < p[0] < 0.7
+    btc = flat_btc(jump_at=T0 + 100, jump=200)  # +20 bps early in the window
+    t = np.array([T0 + 290])
+    p = fair_up_prob(T0, t, btc, btc.mean_range(T0 - 60, T0), btc.vol_bps(t))
+    assert p[0] > 0.95
+
+
+def test_features_have_no_lookahead():
+    btc = flat_btc(jump_at=T0 + 100, jump=500)
+    tape = pd.DataFrame({"ts": [T0 + 100], "outcome": ["Up"], "side": ["BUY"], "price": [0.9], "size": [10.0]})
+    f = window_features(T0, np.array([T0 + 100, T0 + 101, T0 + 102]), btc, tape)
+    # at t = jump second, neither the BTC jump nor the fill at that second is visible yet
+    assert abs(f["delta_bps"].iloc[0]) < 5
+    assert np.isnan(f["up_px"].iloc[0])
+    assert f["delta_bps"].iloc[2] > 40 and f["up_px"].iloc[1] == 0.9
+
+
+# ------------------------------------------------------------------ maker fills
+
+def _maker_case(bid, queue):
+    pol = maker.QuotePolicy("t", None, offset=0.0, quote_shares=10, budget_usdc=100, active=(0, 300))
+    ds = pd.DataFrame({"window_ts": T0, "t": [T0 + 50], "winner": "Up", "up_px": [bid], "fair_up": [0.5]})
+    for c in maker.Q_COLS:
+        if c not in ds:
+            ds[c] = 0.0
+    ds["up_px"] = bid  # baseline bid = side_px - 0 = bid on the Up side
+    tape = pd.DataFrame({"ts": [T0 + 52], "outcome": ["Up"], "side": ["SELL"], "price": [0.40], "size": [50.0]})
+    return maker.simulate(pol, ds, {T0: tape}, step=5, queue=queue)
+
+
+def test_maker_fill_rules():
+    assert _maker_case(0.45, "back").loc[T0, "clone_up"] == 10      # traded through our bid
+    assert _maker_case(0.40, "back").loc[T0, "clone_up"] == 0       # only at our price: back of queue
+    assert _maker_case(0.40, "touch").loc[T0, "clone_up"] == 10     # touch fills at our price
+    assert _maker_case(0.35, "touch").loc[T0, "clone_up"] == 0      # trade above our bid
+
+
+# ------------------------------------------------------------------ evaluation
+
+def test_f1_with_tolerance():
+    a = {"pred": np.array([2]), "real": np.array([2]), "tp": np.array([1]), "tp1": np.array([2]),
+         "tp1r": np.array([2]), "same": np.array([1]), "traded_real": np.array([True]),
+         "traded_clone": np.array([True]), "dir_ok": np.array([1.0]), "pnl_real": np.array([1.0]),
+         "pnl_clone": np.array([1.0]), "vol_real": np.array([10.0]), "vol_clone": np.array([2.0])}
+    m = clone._metrics(a)
+    assert m["precision"] == 0.5 and m["precision_pm1"] == 1.0 and m["f1_pm1"] == 1.0
+    assert m["volume_ratio"] == pytest.approx(0.2) and m["windows_ratio"] == 1.0
+
+
+# ------------------------------------------------------------------ maker: symmetric quoting labels
+
+def _slots(rows):
+    """rows: (t, is_up, ref_bid)"""
+    return pd.DataFrame([{"window_ts": T0, "t": t, "is_up": float(u), "ref_bid": r} for t, u, r in rows])
+
+
+def _tape(rows):
+    """rows: (ts, outcome, side, price, size)"""
+    return {T0: pd.DataFrame(rows, columns=["ts", "outcome", "side", "price", "size"])}
+
+
+def _fills(rows):
+    """rows: (ts, outcome)"""
+    return pd.DataFrame([{"window_ts": T0, "ts": ts, "outcome": o} for ts, o in rows],
+                        columns=["window_ts", "ts", "outcome"])
+
+
+def test_labels_only_where_a_taker_traded_through():
+    slots = _slots([(T0 + 50, True, 0.45), (T0 + 60, True, 0.45), (T0 + 70, True, 0.45), (T0 + 80, True, 0.45)])
+    tape = _tape([
+        (T0 + 51, "Up", "SELL", 0.40, 10),   # slot 50: through 0.45
+        (T0 + 61, "Up", "SELL", 0.40, 10),   # slot 60: through 0.45
+        (T0 + 71, "Up", "SELL", 0.45, 10),   # slot 70: AT the bid, not through -> unknown
+        # slot 80: no trades -> unknown
+    ])
+    fills = _fills([(T0 + 52, "Up")])         # wallet filled only in slot 50
+    y = maker.label_quotes(slots, tape, fills, step=5)
+    assert y[0] == 1.0 and y[1] == 0.0
+    assert np.isnan(y[2]) and np.isnan(y[3])
+
+
+def test_labels_are_per_side_and_use_complementary_trades():
+    # taker BUYS Down at 0.62 -> it is matched against Up bids at 0.38: through an Up bid at 0.40
+    slots = _slots([(T0 + 50, True, 0.40), (T0 + 50, False, 0.40)])
+    tape = _tape([(T0 + 51, "Down", "BUY", 0.62, 10)])
+    fills = _fills([(T0 + 52, "Down")])       # a Down fill must not count as quoting on Up
+    y = maker.label_quotes(slots, tape, fills, step=5)
+    assert y[0] == 0.0                         # Up: traded through, wallet not filled on Up
+    assert np.isnan(y[1])                      # Down bids were not hit by this trade
+
+
+def test_labels_ignore_fills_outside_the_slot():
+    slots = _slots([(T0 + 50, True, 0.45)])
+    tape = _tape([(T0 + 51, "Up", "SELL", 0.40, 10)])
+    for ts in (T0 + 49, T0 + 55):              # just before the slot / first second of the next slot
+        assert maker.label_quotes(slots, tape, _fills([(ts, "Up")]), step=5)[0] == 0.0
+
+
+def test_inventory_features_use_only_fills_strictly_before_the_slot():
+    btc = flat_btc()
+    m = market("Up")
+    tr = trades([[T0 + 12, "BUY", "Up", 0.5, 4, False], [T0 + 30, "BUY", "Up", 0.5, 6, False]])
+    tr = analysis.add_fees(tr, m)
+    ds = clone.build_dataset(tr, m, {T0: None}, btc, step=5, pre=0)
+    pos = ds.set_index("t")["pos_up"]
+    spent = ds.set_index("t")["spent"]
+    assert pos[T0 + 10] == 0 and pos[T0 + 15] == 4      # fill at +12 is in slot [10,15): visible from +15
+    assert pos[T0 + 30] == 4 and pos[T0 + 35] == 10     # fill at +30 visible only from the next slot
+    assert spent[T0 + 35] == pytest.approx(5.0)
+
+
+def test_reference_bids_are_out_of_fold():
+    rng = np.random.default_rng(1)
+    wins = [T0 + 300 * i for i in range(10)]
+    q = pd.DataFrame({c: rng.normal(size=400) for c in maker.Q_COLS})
+    q["window_ts"] = np.repeat(wins, 40)
+    q["price"] = np.where(q["window_ts"] == wins[0], 0.90, 0.20)   # window 0 is an outlier
+    grid = q.drop(columns="price").copy()
+    ref = maker.reference_bids(grid, q)
+    assert np.nanmax(ref[grid["window_ts"] == wins[0]]) < 0.5      # never learned from its own fills
+
+
+# ------------------------------------------------------------------ maker: pair cap, hedged split
+
+def test_inventory_pair_cap():
+    up, dn = maker.pair_capped([0.55], [0.45], sh_up=[10], sh_dn=[0], cost_up=[6.0], cost_dn=[0], cap=0.97)
+    assert up[0] == 0.55 and dn[0] == pytest.approx(0.37)          # holding Up at 0.60 -> Down <= 0.37
+    up, dn = maker.pair_capped([0.55], [0.45], sh_up=[0], sh_dn=[0], cost_up=[0], cost_dn=[0], cap=0.97)
+    assert up[0] == 0.55 and dn[0] == 0.45                         # no inventory: quote normally
+    up, dn = maker.pair_capped([0.55], [0.30], sh_up=[10], sh_dn=[0], cost_up=[9.7], cost_dn=[0], cap=0.97)
+    assert np.isnan(dn[0])                                         # cap - c below one tick: no bid
+
+
+def test_hedged_plus_directional_equals_total():
+    # 10 Up at 0.45 + 14 Down at 0.50, Up wins: pnl = 10 - 4.5 - 7 = -1.5
+    h, d = maker.hedge_split([10], [14], [4.5], [7.0], [-1.5])
+    assert h[0] == pytest.approx(10 * (1 - 0.45 - 0.50))
+    assert h[0] + d[0] == pytest.approx(-1.5)
+    h, d = maker.hedge_split([5], [0], [2.0], [0], [3.0])
+    assert h[0] == 0 and d[0] == 3.0
+
+
+def test_maker_simulation_respects_quoting_model():
+    class Never:
+        def predict_proba(self, X):
+            return np.column_stack([np.ones(len(X)), np.zeros(len(X))])
+
+    pol = maker.QuotePolicy("t", None, offset=0.0, quote_shares=10, budget_usdc=100, active=(0, 300),
+                            clf=Never(), threshold=0.5)
+    ds = pd.DataFrame({"window_ts": T0, "t": [T0 + 50], "winner": "Up", "up_px": [0.45], "fair_up": [0.5]})
+    for c in maker.Q_COLS:
+        if c not in ds:
+            ds[c] = 0.0
+    tape = pd.DataFrame({"ts": [T0 + 52], "outcome": ["Up"], "side": ["SELL"], "price": [0.40], "size": [50.0]})
+    assert maker.simulate(pol, ds, {T0: tape}).loc[T0, "clone_actions"] == 0
+
+
+# ------------------------------------------------------------------ taker: conditional sizing
+
+def _acts(n, seed=0):
+    rng = np.random.default_rng(seed)
+    a = pd.DataFrame({c: rng.normal(size=n) for c in clone.X_COLS})
+    a["window_ts"] = T0 + 300 * (np.arange(n) % 20)
+    a["label"] = "BUY_Up"
+    # big bets when BTC is far above the open, small otherwise (+ noise)
+    a["label_usdc"] = np.where(a["delta_bps"] > 1.0, 100.0, 2.0) * np.exp(rng.normal(0, 0.3, n))
+    return a
+
+
+def test_size_model_learns_state_dependent_size():
+    a = _acts(600)
+    sm = clone.fit_size_model(a)
+    assert sm.model is not None and sm.smear > 1.0               # smearing corrects the log back-transform
+    hi = a[a.delta_bps > 1.5].head(50)
+    lo = a[a.delta_bps < 0].head(50)
+    p_hi, p_lo = sm.predict(hi, hi["label"]), sm.predict(lo, lo["label"])
+    assert np.median(p_hi) > 10 * np.median(p_lo)
+    assert p_hi.max() <= a["label_usdc"].max() + 1e-9 and p_lo.min() >= a["label_usdc"].min() - 1e-9
+    assert clone.fit_size_model(a).predict(a.iloc[:0], []).size == 0
+
+
+def test_size_model_falls_back_to_median_below_min_actions():
+    a = _acts(20)
+    sm = clone.fit_size_model(a, min_actions=30)
+    assert sm.model is None
+    assert sm.predict(a, a["label"])[0] == pytest.approx(a["label_usdc"].median())
+
+
+def test_activity_warning():
+    pol = {"windows_ratio": (0.3, 0, 0), "volume_ratio": (0.1, 0, 0), "windows_traded": (30, 0, 0),
+           "volume": (10, 0, 0)}
+    real = {"windows_traded": 100, "volume": 100}
+    w = clone.activity_warning(pol, real, 0.5, 0.25)
+    assert "too passive" in w and "undersized" in w
+    pol.update(windows_ratio=(0.8, 0, 0), volume_ratio=(0.9, 0, 0))
+    assert clone.activity_warning(pol, real, 0.5, 0.25) is None
+
+
+def test_offset_reference_is_lower_than_typical_bid():
+    q = pd.DataFrame({"side_px": [0.50] * 4, "price": [0.49, 0.48, 0.45, 0.40]})
+    off = maker.offset_reference(q, 0.75)
+    assert off > np.median(q["side_px"] - q["price"])            # deeper than the median offset
+    assert off == pytest.approx(np.quantile([0.01, 0.02, 0.05, 0.10], 0.75))

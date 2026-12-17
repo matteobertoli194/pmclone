@@ -1,0 +1,74 @@
+"""HTTP helpers: retrying JSON GET and a simple on-disk cache."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+import requests
+
+ROOT = Path(__file__).resolve().parent.parent
+CACHE_DIR = Path(os.environ.get("PMCLONE_CACHE", ROOT / "data" / "cache"))
+
+_local = threading.local()
+
+
+def _session() -> requests.Session:
+    s = getattr(_local, "session", None)
+    if s is None:
+        s = requests.Session()
+        s.headers["User-Agent"] = "pmclone/0.1"
+        _local.session = s
+    return s
+
+
+def get_json(url: str, params: dict | None = None, retries: int = 7) -> Any:
+    last_err: Exception | None = None
+    for attempt in range(retries):
+        try:
+            r = _session().get(url, params=params, timeout=30)
+        except requests.RequestException as e:  # network hiccup
+            last_err = e
+            time.sleep(min(2**attempt, 30))
+            continue
+        if r.status_code == 429 or r.status_code >= 500:
+            wait = r.headers.get("Retry-After")
+            time.sleep(min(float(wait) if wait else 2**attempt, 60))
+            last_err = RuntimeError(f"HTTP {r.status_code}")
+            continue
+        if r.status_code >= 400:
+            raise RuntimeError(f"HTTP {r.status_code} for {r.url}: {r.text[:300]}")
+        return r.json()
+    raise RuntimeError(f"GET failed after {retries} attempts: {url} {params} ({last_err})")
+
+
+def _cache_path(key: str) -> Path:
+    h = hashlib.sha1(key.encode()).hexdigest()
+    return CACHE_DIR / h[:2] / f"{h}.json"
+
+
+def cache_get(key: str) -> Any | None:
+    p = _cache_path(key)
+    return json.loads(p.read_text()) if p.exists() else None
+
+
+def cached(key: str, fn: Callable[[], Any], store: Callable[[Any], bool] = lambda _: True) -> Any:
+    """Return the cached value for `key`, or compute it with `fn`.
+
+    The result is written to disk only if `store(result)` is true (e.g. only
+    once a market is closed, so live data is never frozen in the cache).
+    """
+    p = _cache_path(key)
+    if p.exists():
+        return json.loads(p.read_text())
+    val = fn()
+    if store(val):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(f".tmp{threading.get_ident()}")
+        tmp.write_text(json.dumps(val))
+        tmp.replace(p)
+    return val

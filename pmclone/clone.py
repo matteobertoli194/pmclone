@@ -1,0 +1,464 @@
+"""Level 3-4: learn a wallet's decision policy and replay it on unseen windows.
+
+The policy is a function  state -> action  evaluated every `step` seconds:
+  state  = market features (see features.FEATURES) + the clone's own position
+  action = NONE | BUY_Up | BUY_Down | SELL_Up | SELL_Down
+Labels come from what the wallet actually did in each [t, t+step) slot.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field, replace
+
+import numpy as np
+import pandas as pd
+from sklearn.base import clone as clone_estimator
+from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
+from sklearn.model_selection import GroupKFold, cross_val_predict
+from sklearn.tree import DecisionTreeClassifier, export_text
+
+from .btc import BtcSeries
+from .features import FEATURES, window_features
+from .polymarket import WINDOW, Market, taker_fee
+
+POS_FEATURES = ["pos_up", "pos_down", "n_actions"]
+X_COLS = FEATURES + POS_FEATURES
+ACTIONS = ["BUY_Up", "BUY_Down", "SELL_Up", "SELL_Down"]
+NONE = "NONE"
+
+
+def build_dataset(trades: pd.DataFrame, markets: dict[int, Market], tapes: dict, btc: BtcSeries,
+                  step: int = 5, pre: int = 60) -> pd.DataFrame:
+    """One row per (window, decision time) with features and the wallet's action."""
+    by_w = {w: g for w, g in trades.groupby("window_ts")}
+    rows = []
+    for w, m in sorted(markets.items()):
+        if m.winner is None:
+            continue
+        times = np.arange(w - pre, w + WINDOW, step)
+        f = window_features(w, times, btc, tapes.get(w))
+        g = by_w.get(w)
+        label = np.full(len(times), NONE, dtype=object)
+        label_usdc = np.zeros(len(times))
+        pos_up = np.zeros(len(times))
+        pos_down = np.zeros(len(times))
+        n_act = np.zeros(len(times))
+        spent = np.zeros(len(times))
+        if g is not None:
+            slot = (g["ts"].to_numpy() - (w - pre)) // step
+            act = (g["side"] + "_" + g["outcome"]).to_numpy()
+            usdc = g["usdc"].to_numpy()
+            d_up, d_down = g["d_up"].to_numpy(), g["d_down"].to_numpy()
+            buy_usdc = np.where(g["side"].to_numpy() == "BUY", usdc, 0.0)
+            for k in range(len(times)):
+                before = slot < k
+                pos_up[k] = d_up[before].sum()
+                pos_down[k] = d_down[before].sum()
+                n_act[k] = len(np.unique(slot[before]))
+                spent[k] = buy_usdc[before].sum()
+                here = slot == k
+                if here.any():
+                    s = pd.Series(usdc[here]).groupby(act[here]).sum()
+                    label[k] = s.idxmax()
+                    label_usdc[k] = s.max()
+        f["pos_up"], f["pos_down"], f["n_actions"], f["spent"] = pos_up, pos_down, n_act, spent
+        f["label"], f["label_usdc"] = label, label_usdc
+        f["winner"] = m.winner
+        rows.append(f)
+    return pd.concat(rows, ignore_index=True)
+
+
+def _size_X(X: pd.DataFrame, actions) -> pd.DataFrame:
+    Z = X[X_COLS].copy()
+    a = np.asarray(actions, dtype=object)
+    for act in ACTIONS:
+        Z[f"is_{act}"] = (a == act).astype(float)
+    return Z
+
+
+@dataclass
+class SizeModel:
+    """USDC per action conditional on state and action.
+
+    Fitted on log(USDC) so a few huge bets don't dominate the loss; the
+    back-transform exp(prediction) estimates the conditional *median*, which
+    would systematically under-size, so it is multiplied by Duan's smearing
+    factor mean(exp(out-of-fold residual)). Predictions are clipped to the
+    range of sizes seen in training (no extrapolation to bets never made).
+    """
+    model: object | None
+    smear: float
+    lo: float
+    hi: float
+    median: dict
+
+    def predict(self, X: pd.DataFrame, actions) -> np.ndarray:
+        actions = np.asarray(actions, dtype=object)
+        med = np.array([self.median.get(a, 0.0) for a in actions], dtype=float)
+        if self.model is None or not len(actions):
+            return med
+        p = np.exp(self.model.predict(_size_X(X, actions))) * self.smear
+        return np.clip(p, self.lo, self.hi)
+
+
+def fit_size_model(acts: pd.DataFrame, min_actions: int = 30) -> SizeModel:
+    """`acts`: dataset rows where the wallet acted (label != NONE, label_usdc > 0)."""
+    acts = acts[acts["label_usdc"] > 0]
+    median = acts.groupby("label")["label_usdc"].median().to_dict()
+    if len(acts) < min_actions:
+        return SizeModel(None, 1.0, 0.0, np.inf, median)
+    Z, y = _size_X(acts, acts["label"]), np.log(acts["label_usdc"].to_numpy())
+    reg = HistGradientBoostingRegressor(max_iter=200, learning_rate=0.05, max_leaf_nodes=15,
+                                        l2_regularization=1.0, min_samples_leaf=10, random_state=0)
+    if acts["window_ts"].nunique() >= 5:
+        oof = cross_val_predict(clone_estimator(reg), Z, y, groups=acts["window_ts"], cv=GroupKFold(5))
+        smear = float(np.mean(np.exp(y - oof)))
+    else:
+        smear = 1.0
+    reg.fit(Z, y)
+    usdc = acts["label_usdc"].to_numpy()
+    return SizeModel(reg, smear, float(usdc.min()), float(usdc.max()), median)
+
+
+@dataclass
+class ModelPolicy:
+    """Any sklearn classifier over X_COLS + a threshold on P(act)."""
+    name: str
+    model: object
+    threshold: float
+    size_usdc: dict
+    classes: list
+    sizer: SizeModel | None = None   # None -> fixed median size per action
+
+    def sizes(self, X: pd.DataFrame, actions) -> np.ndarray:
+        if self.sizer is not None:
+            return self.sizer.predict(X, actions)
+        return np.array([self.size_usdc.get(a, 0.0) for a in actions], dtype=float)
+
+    def decide(self, X: pd.DataFrame) -> np.ndarray:
+        P = self.model.predict_proba(X[X_COLS])
+        ci = {c: i for i, c in enumerate(self.classes)}
+        p_none = P[:, ci[NONE]] if NONE in ci else np.zeros(len(X))
+        act_cols = [c for c in self.classes if c != NONE]
+        if not act_cols:
+            return np.full(len(X), NONE, dtype=object)
+        A = P[:, [ci[c] for c in act_cols]]
+        best = np.array(act_cols, dtype=object)[A.argmax(1)]
+        return np.where(1 - p_none >= self.threshold, best, NONE)
+
+
+@dataclass
+class FavoritePolicy:
+    """Naive baseline: once per window, at the wallet's typical entry time,
+    buy whichever side the market currently favours, with the wallet's typical size."""
+    name: str
+    entry_secs_left: int
+    step: int
+    size_usdc: dict
+
+    def decide(self, X: pd.DataFrame) -> np.ndarray:
+        sl = X["secs_left"].to_numpy()
+        hit = (sl <= self.entry_secs_left) & (sl > self.entry_secs_left - self.step) & (X["n_actions"].to_numpy() == 0)
+        up = X["up_px"].to_numpy()
+        side = np.where(up >= 0.5, "BUY_Up", "BUY_Down")
+        return np.where(hit & ~np.isnan(up), side, NONE).astype(object)
+
+    def sizes(self, X: pd.DataFrame, actions) -> np.ndarray:
+        return np.array([self.size_usdc.get(a, 0.0) for a in actions], dtype=float)
+
+
+def _calibrated(name: str, model, ds: pd.DataFrame, size: dict) -> ModelPolicy:
+    """Fit `model` and pick the threshold so the policy acts as often as the wallet.
+
+    Out-of-fold probabilities (grouped by window) are used: in-sample ones are
+    over-confident and would make the clone too passive on new data.
+    """
+    X, y = ds[X_COLS], ds["label"].to_numpy()
+    model.fit(X, y)
+    classes = list(model.classes_)
+    act_rate = (y != NONE).mean()
+    if NONE in classes and ds["window_ts"].nunique() >= 10:
+        oof = cross_val_predict(clone_estimator(model), X, y, groups=ds["window_ts"], cv=GroupKFold(5),
+                                method="predict_proba")
+        p_none = oof[:, classes.index(NONE)]
+    else:
+        p_none = model.predict_proba(X)[:, classes.index(NONE)] if NONE in classes else np.zeros(len(X))
+    threshold = float(np.quantile(1 - p_none, 1 - act_rate)) if 0 < act_rate < 1 else 0.5
+    return ModelPolicy(name, model, threshold, size, classes)
+
+
+@dataclass
+class TrainResult:
+    policies: dict            # name -> policy; "clone" is the main one
+    rules_when: str = ""
+    rules_side: str = ""
+    importance: dict = field(default_factory=dict)
+
+    @property
+    def size_usdc(self):
+        return self.policies["clone"].size_usdc
+
+
+def train(ds: pd.DataFrame, step: int = 5, min_actions: int = 30) -> TrainResult:
+    X, y = ds[X_COLS], ds["label"].to_numpy()
+    acts = ds[ds.label != NONE]
+    size = acts.groupby("label")["label_usdc"].median().to_dict()
+    leaf = max(20, len(ds) // 300)
+
+    clone_median = _calibrated("clone_median", HistGradientBoostingClassifier(
+        max_iter=300, learning_rate=0.05, max_leaf_nodes=31, l2_regularization=1.0, random_state=0), ds, size)
+    sizer = fit_size_model(acts, min_actions)
+    # same decisions, conditional size (falls back to the median below min_actions)
+    clone = replace(clone_median, name="clone", sizer=sizer if sizer.model is not None else None)
+    rules = _calibrated("rules", DecisionTreeClassifier(max_depth=4, min_samples_leaf=leaf, random_state=0), ds, size)
+
+    # baseline: typical first-entry time of the wallet, snapped to the decision grid
+    first = acts.groupby("window_ts")["secs_left"].max()
+    entry = int(round(first.median() / step) * step) if len(first) else 60
+    buy_sizes = acts.loc[acts.label.str.startswith("BUY"), "label_usdc"]
+    b_size = float(buy_sizes.median()) if len(buy_sizes) else 1.0
+    baseline = FavoritePolicy("baseline", entry, step, {"BUY_Up": b_size, "BUY_Down": b_size})
+
+    # readable approximations of the policy
+    t_when = DecisionTreeClassifier(max_depth=4, min_samples_leaf=leaf, class_weight="balanced", random_state=0)
+    t_when.fit(X, np.where(y == NONE, "wait", "act"))
+    rules_side = ""
+    if acts["label"].nunique() > 1:
+        t_side = DecisionTreeClassifier(max_depth=3, min_samples_leaf=max(10, len(acts) // 100), random_state=0)
+        t_side.fit(acts[X_COLS], acts["label"])
+        rules_side = export_text(t_side, feature_names=X_COLS, decimals=3, show_weights=False)
+    imp = dict(sorted(zip(X_COLS, t_when.feature_importances_), key=lambda kv: -kv[1]))
+    return TrainResult({"clone": clone, "clone_median": clone_median, "rules": rules, "baseline": baseline},
+                       rules_when=export_text(t_when, feature_names=X_COLS, decimals=3),
+                       rules_side=rules_side, importance=imp)
+
+
+def simulate(policy, ds: pd.DataFrame, fill: str = "taker", slippage: float = 0.01,
+             fee_rate: float = 0.05) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Run the clone on the windows in `ds`, using its OWN position as state.
+
+    fill="taker": pays last price + slippage and the taker fee.
+    fill="maker": assumes a resting order fills at the last traded price, no fee
+                  (optimistic: queue position and adverse selection are ignored).
+    """
+    ds = ds.sort_values(["window_ts", "t"]).reset_index(drop=True)
+    ds["k"] = ds.groupby("window_ts").cumcount()
+    windows = ds["window_ts"].unique()
+    wi = {w: i for i, w in enumerate(windows)}
+    n = len(windows)
+    pos_up, pos_down, cash, fees, n_act, vol = (np.zeros(n) for _ in range(6))
+    log = []
+    slip = slippage if fill == "taker" else 0.0
+    for k, step_rows in ds.groupby("k", sort=True):
+        idx = step_rows["window_ts"].map(wi).to_numpy()
+        X = step_rows.copy()
+        X["pos_up"], X["pos_down"], X["n_actions"] = pos_up[idx], pos_down[idx], n_act[idx]
+        acts = policy.decide(X)
+        acted = acts != NONE
+        size_vec = np.zeros(len(acts))
+        if acted.any():
+            size_vec[acted] = policy.sizes(X[acted], acts[acted])
+        for row_i, (a, i) in enumerate(zip(acts, idx)):
+            if a == NONE:
+                continue
+            up = X["up_px"].iat[row_i]
+            if np.isnan(up):
+                continue
+            side, outcome = a.split("_")
+            mkt = up if outcome == "Up" else 1 - up
+            px = float(np.clip(mkt + (slip if side == "BUY" else -slip), 0.01, 0.99))
+            usdc = size_vec[row_i]
+            shares = usdc / px
+            held = pos_up if outcome == "Up" else pos_down
+            if side == "SELL":
+                shares = min(shares, max(held[i], 0.0))
+                if shares <= 0:
+                    continue
+            fee = taker_fee(shares, px, fee_rate) if fill == "taker" else 0.0
+            sign = -1 if side == "BUY" else 1
+            cash[i] += sign * shares * px - fee
+            fees[i] += fee
+            held[i] -= sign * shares
+            n_act[i] += 1
+            vol[i] += shares * px
+            log.append({"window_ts": windows[i], "t": X["t"].iat[row_i], "action": a, "price": px,
+                        "shares": shares, "usdc": shares * px, "fee": fee})
+    winners = ds.groupby("window_ts")["winner"].first().reindex(windows).to_numpy()
+    payout = np.where(winners == "Up", pos_up, np.where(winners == "Down", pos_down, 0.0))
+    res = pd.DataFrame({"window_ts": windows, "clone_pnl": cash + payout, "clone_fees": fees,
+                        "clone_up": pos_up, "clone_down": pos_down, "clone_actions": n_act,
+                        "clone_volume": vol, "winner": winners}).set_index("window_ts")
+    return res, pd.DataFrame(log, columns=["window_ts", "t", "action", "price", "shares", "usdc", "fee"])
+
+
+def window_frame(policy, test: pd.DataFrame, sim: pd.DataFrame, real_win: pd.DataFrame) -> pd.DataFrame:
+    """Per-window fidelity counts for one policy on the test windows.
+
+    Timing metrics are open-loop (the policy sees the wallet's real position at
+    every slot); traded windows, direction and PnL come from the closed-loop
+    simulation (the policy trades on its own position).
+    """
+    t = test.sort_values(["window_ts", "t"])
+    y = t["label"].to_numpy()
+    pred = policy.decide(t)
+    ar, ap = y != NONE, pred != NONE
+    # tolerant timing: a real action within +-1 slot, never across windows
+    def near(flags):
+        return (pd.Series(flags.astype(float), index=t.index).groupby(t["window_ts"].to_numpy())
+                .transform(lambda s: s.rolling(3, center=True, min_periods=1).max()).to_numpy() > 0)
+
+    g = pd.DataFrame({"w": t["window_ts"].to_numpy(), "real": ar, "pred": ap, "tp": ar & ap,
+                      "tp1": ap & near(ar),      # clone actions with a real action within +-1 slot
+                      "tp1r": ar & near(ap),     # real actions with a clone action within +-1 slot
+                      "same": ar & ap & (pred == y)}).groupby("w").sum()
+    f = g.reindex(sim.index).fillna(0)
+    real = real_win.reindex(sim.index)
+    f["traded_real"] = real["n_fills"].fillna(0).to_numpy() > 0
+    f["traded_clone"] = sim["clone_actions"].to_numpy() > 0
+    net_r = (real["shares_up"] - real["shares_down"]).fillna(0).to_numpy()
+    net_c = (sim["clone_up"] - sim["clone_down"]).to_numpy()
+    m = f["traded_real"].to_numpy() & f["traded_clone"].to_numpy() & (net_r != 0) & (net_c != 0)
+    f["dir_ok"] = np.where(m, (np.sign(net_r) == np.sign(net_c)).astype(float), np.nan)
+    f["pnl_real"] = real["pnl"].fillna(0).to_numpy()
+    f["pnl_clone"] = sim["clone_pnl"].to_numpy()
+    f["vol_real"] = real["volume_usdc"].fillna(0).to_numpy()
+    f["vol_clone"] = sim["clone_volume"].to_numpy()
+    return f
+
+
+METRICS = ["volume", "volume_ratio", "windows_ratio", "f1_pm1", "recall_pm1", "window_overlap", "precision_pm1", "precision", "recall", "same_action", "direction_agreement",
+           "windows_traded", "pnl", "pnl_corr"]
+
+
+def _metrics(a: dict, idx=None) -> dict:
+    s = (lambda k: a[k]) if idx is None else (lambda k: a[k][idx])
+    pred, real, tp = s("pred").sum(), s("real").sum(), s("tp").sum()
+    tr, tc = s("traded_real"), s("traded_clone")
+    d = s("dir_ok")
+    pr, pc = s("pnl_real"), s("pnl_clone")
+    corr = float(np.corrcoef(pr, pc)[0, 1]) if pr.std() > 0 and pc.std() > 0 else np.nan
+    p1 = s("tp1").sum() / max(pred, 1)
+    r1 = s("tp1r").sum() / max(real, 1)
+    return {
+        "f1_pm1": 2 * p1 * r1 / (p1 + r1) if p1 + r1 > 0 else 0.0,
+        "recall_pm1": r1,
+        "window_overlap": (tr & tc).sum() / max((tr | tc).sum(), 1),
+        "precision_pm1": s("tp1").sum() / max(pred, 1),
+        "precision": tp / max(pred, 1),
+        "recall": tp / max(real, 1),
+        "same_action": s("same").sum() / tp if tp else np.nan,
+        "direction_agreement": np.nanmean(d) if (~np.isnan(d)).any() else np.nan,
+        "windows_traded": float(tc.sum()),
+        "pnl": float(pc.sum()),
+        "pnl_corr": corr,
+        "pnl_real": float(pr.sum()),
+        **_activity(s),
+    }
+
+
+def _activity(s) -> dict:
+    """Clone volume / windows relative to the real wallet (shared with maker mode)."""
+    vr, vc = s("vol_real").sum(), s("vol_clone").sum()
+    tr, tc = s("traded_real").sum(), s("traded_clone").sum()
+    return {"volume": float(vc), "volume_real": float(vr),
+            "volume_ratio": vc / vr if vr > 0 else np.nan,
+            "windows_ratio": tc / tr if tr > 0 else np.nan}
+
+
+def _ci(x):
+    x = np.asarray(x, dtype=float)
+    x = x[~np.isnan(x)]
+    return (float(np.percentile(x, 2.5)), float(np.percentile(x, 97.5))) if len(x) else (np.nan, np.nan)
+
+
+def bootstrap(frames: dict[str, pd.DataFrame], metric_fn, n_boot: int = 1000, seed: int = 0):
+    """Point metrics and a column accessor over paired bootstrap resamples of windows.
+
+    The same resampled windows are used for every policy, so intervals on
+    differences between policies (and vs the real wallet) are paired.
+    """
+    arrays = {k: {c: f[c].to_numpy() for c in f.columns} for k, f in frames.items()}
+    n = len(next(iter(frames.values())))
+    rng = np.random.default_rng(seed)
+    point = {k: metric_fn(a) for k, a in arrays.items()}
+    boots = {k: [] for k in arrays}
+    for _ in range(n_boot):
+        idx = rng.integers(0, n, n)
+        for k, a in arrays.items():
+            boots[k].append(metric_fn(a, idx))
+
+    def col(k, m):
+        return np.array([b[m] for b in boots[k]], dtype=float)
+
+    return n, point, col
+
+
+def compare(frames: dict[str, pd.DataFrame], n_boot: int = 1000, seed: int = 0,
+            passive_windows: float = 0.5, passive_volume: float = 0.25) -> dict:
+    """Point estimates + 95% bootstrap intervals for every policy, plus a verdict."""
+    n, point, col = bootstrap(frames, _metrics, n_boot, seed)
+    out = {"mode": "taker", "n_windows": n, "policies": {}, "diff": {},
+           "passive_thresholds": {"windows": passive_windows, "volume": passive_volume}}
+    for k in frames:
+        out["policies"][k] = {m: (point[k][m], *_ci(col(k, m))) for m in METRICS}
+    out["real"] = {"pnl": (point["clone"]["pnl_real"], *_ci(col("clone", "pnl_real"))),
+                   "volume": point["clone"]["volume_real"],
+                   "windows_traded": float(frames["clone"]["traded_real"].sum())}
+    for k in frames:
+        if k == "clone":
+            continue
+        out["diff"][f"clone-{k}"] = {m: (point["clone"][m] - point[k][m], *_ci(col("clone", m) - col(k, m)))
+                                     for m in ("f1_pm1", "window_overlap", "precision_pm1", "recall_pm1", "pnl",
+                                               "volume")}
+    out["diff"]["clone-real"] = {"pnl": (point["clone"]["pnl"] - point["clone"]["pnl_real"],
+                                         *_ci(col("clone", "pnl") - col("clone", "pnl_real")))}
+    out["verdict"] = verdict(out)
+    return out
+
+
+def activity_warning(pol: dict, real: dict, passive_windows: float, passive_volume: float) -> str | None:
+    """Explicit message when the clone trades far less than the wallet (point estimates)."""
+    wr, vr = pol["windows_ratio"][0], pol["volume_ratio"][0]
+    probs = []
+    if not np.isnan(wr) and wr < passive_windows:
+        probs.append(f"too passive: it trades in {pol['windows_traded'][0]:.0f} windows vs "
+                     f"{real['windows_traded']:.0f} for the wallet ({wr:.0%}, threshold {passive_windows:.0%})")
+    if not np.isnan(vr) and vr < passive_volume:
+        probs.append(f"undersized: its volume is {pol['volume'][0]:,.0f}$ vs {real['volume']:,.0f}$ "
+                     f"for the wallet ({vr:.0%}, threshold {passive_volume:.0%})")
+    if not probs:
+        return None
+    return ("The clone is " + " and ".join(probs) +
+            ". Its PnL cannot be compared with the wallet's: similar numbers would only reflect that it barely trades.")
+
+
+def _sig(t):
+    _, lo, hi = t
+    return 1 if lo > 0 else -1 if hi < 0 else 0
+
+
+def verdict(c: dict) -> list[str]:
+    from .maker import _pnl_verdict
+
+    v = []
+    for other, label in (("baseline", "the naive rule (buy the favourite at the usual time)"),
+                         ("rules", "the readable-rules version")):
+        d = c["diff"].get(f"clone-{other}")
+        if not d:
+            continue
+        s = _sig(d["f1_pm1"])
+        pts = d["f1_pm1"][0] * 100
+        if s > 0:
+            v.append(f"Fidelity: the clone reproduces the wallet's actions better than {label}: "
+                     f"+{pts:.0f} F1 points (timing ±1 slot), significant.")
+        elif s < 0:
+            v.append(f"Fidelity: the clone imitates the wallet WORSE than {label} ({pts:+.0f} points, significant).")
+        else:
+            v.append(f"Fidelity: no significant difference vs {label} ({pts:+.0f} points).")
+    d = c["diff"].get("clone-clone_median")
+    if d:
+        p_new, p_old = c["policies"]["clone"], c["policies"]["clone_median"]
+        v.append(f"Sizing: conditional sizes move clone volume from {p_old['volume'][0]:,.0f}$ "
+                 f"({p_old['volume_ratio'][0]:.0%} of the wallet's) to {p_new['volume'][0]:,.0f}$ "
+                 f"({p_new['volume_ratio'][0]:.0%}); PnL {p_old['pnl'][0]:+.2f}$ → {p_new['pnl'][0]:+.2f}$ "
+                 f"(difference {d['pnl'][0]:+.2f}$ [{d['pnl'][1]:+.2f}, {d['pnl'][2]:+.2f}]).")
+    return v + _pnl_verdict(c, c["n_windows"])
