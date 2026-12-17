@@ -175,6 +175,8 @@ def _row(rid: str, e: dict, res=None, err: str | None = None) -> dict:
         "f1_open_gain": go[0], "f1_open_gain_lo": go[1], "f1_open_gain_hi": go[2],
         "beats_baseline_open": bool(go[1] > 0),
         "self_start_gap": pc["f1_pm1"][0] - pc["f1_closed"][0],
+        "variant": getattr(res.policy, "variant", "current"),
+        **{f"val_f1_{k}": v for k, v in getattr(res.policy, "val_f1", {}).items()},
         "clone_pnl": pc["pnl"][0], "clone_pnl_lo": pc["pnl"][1], "clone_pnl_hi": pc["pnl"][2],
         "real_pnl": rp[0], "real_pnl_lo": rp[1], "real_pnl_hi": rp[2],
         "pnl_diff": d[0], "pnl_diff_lo": d[1], "pnl_diff_hi": d[2],
@@ -425,11 +427,11 @@ def fidelity_chart(summary: pd.DataFrame, path: Path, title: str = "Cloning 30 P
                    footer: str = "") -> Path:
     """Phone-readable dot plot (4:5, 1200×1500 px): one row per wallet sorted by clone F1 (closed-loop),
     95% CI bar, naive-baseline marker, hollow open-loop marker ("timing given the bot's real history"),
-    dots coloured by regularity of entry time, dashed median line."""
+    dots coloured by the bot's actions per window (log scale), dashed median line."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    from matplotlib.colors import LinearSegmentedColormap, Normalize
+    from matplotlib.colors import LinearSegmentedColormap, LogNorm
     from matplotlib.lines import Line2D
 
     df = summary.copy()
@@ -442,14 +444,14 @@ def fidelity_chart(summary: pd.DataFrame, path: Path, title: str = "Cloning 30 P
     plt.rcParams.update({"font.family": "sans-serif", "font.sans-serif": ["Helvetica Neue", "Helvetica", "Arial", "DejaVu Sans"]})
     fig = plt.figure(figsize=(8, 10), dpi=150, facecolor="white")
     ax = fig.add_axes([0.13, 0.11, 0.70, 0.64])
-    cax = fig.add_axes([0.875, 0.32, 0.025, 0.28])
+    cax = fig.add_axes([0.86, 0.32, 0.025, 0.28])
 
     # failed wallets sit at the bottom with a label, so every wallet is visible
     rows = list(failed["id"]) + list(ok["id"])
     y = {rid: i for i, rid in enumerate(rows)}
-    cmap = LinearSegmentedColormap.from_list("regularity", BLUE_RAMP[::-1])  # low spread (regular) = dark
-    spread = ok["entry_spread_s"].astype(float)
-    norm = Normalize(vmin=float(spread.min()), vmax=float(spread.quantile(0.95)))
+    cmap = LinearSegmentedColormap.from_list("busy", BLUE_RAMP)  # more actions per window = darker
+    apw = ok["actions_per_window"].astype(float).clip(lower=1.0)
+    norm = LogNorm(vmin=1.0, vmax=max(float(apw.max()), 30.0))
 
     for x in (0, 0.25, 0.5, 0.75, 1.0):
         ax.axvline(x, color=GRID, lw=0.8, zorder=0)
@@ -458,7 +460,7 @@ def fidelity_chart(summary: pd.DataFrame, path: Path, title: str = "Cloning 30 P
     ax.scatter(ok["f1_baseline"], yy, marker="|", s=160, linewidths=2.2, color=INK2, zorder=2)
     if "f1_open" in ok:
         ax.scatter(ok["f1_open"], yy, marker="o", s=70, facecolors="none", edgecolors=INK2, linewidths=1.4, zorder=2)
-    ax.scatter(ok["f1"], yy, c=spread.clip(upper=norm.vmax), cmap=cmap, norm=norm, s=110,
+    ax.scatter(ok["f1"], yy, c=apw, cmap=cmap, norm=norm, s=110,
                edgecolors="white", linewidths=1.6, zorder=3)
     for r in failed.itertuples():
         ax.text(0.01, y[r.id], "analysis failed", va="center", fontsize=11, color=INK2, style="italic")
@@ -490,9 +492,11 @@ def fidelity_chart(summary: pd.DataFrame, path: Path, title: str = "Cloning 30 P
     cb = fig.colorbar(plt.cm.ScalarMappable(norm=norm, cmap=cmap), cax=cax)
     cb.outline.set_visible(False)
     cb.ax.tick_params(labelsize=10, colors=INK2, length=0)
-    cb.set_ticks([norm.vmin, norm.vmax])
-    cb.set_ticklabels(["regular", "irregular"])
-    cax.set_title("Entry\ntime", fontsize=12, color=INK2, loc="left", pad=8)
+    ticks = [t for t in (1, 3, 10, 30) if norm.vmin <= t <= norm.vmax]
+    cb.minorticks_off()
+    cb.set_ticks(ticks)
+    cb.set_ticklabels([str(t) for t in ticks])
+    cax.set_title("Bot's\nactions\nper window", fontsize=12, color=INK2, loc="left", pad=8)
 
     fig.text(0.04, 0.955, title, fontsize=19, fontweight="bold", color=INK, ha="left", va="top")
     fig.text(0.04, 0.905, f"The clone beats the naive rule in {beats} of {n_all} bots · median fidelity {med:.2f}",

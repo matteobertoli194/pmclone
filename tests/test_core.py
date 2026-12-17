@@ -148,6 +148,52 @@ def test_closed_loop_f1_is_zero_when_the_clone_never_trades():
     assert m["f1_pm1"] > 0.9 and m["f1_closed"] == 0.0
 
 
+def _variant_ds(n_windows=100):
+    rows = []
+    for w in range(n_windows):
+        for k in range(4):
+            rows.append({"window_ts": T0 + 300 * w, "t": T0 + 300 * w + 5 * k,
+                         "label": "BUY_Up" if k == 1 else clone.NONE, "label_usdc": 5.0 if k == 1 else 0.0})
+    return pd.DataFrame(rows)
+
+
+def test_variant_is_chosen_on_the_last_training_windows_only(monkeypatch):
+    ds = _variant_ds(100)
+    seen = {"fit": set(), "val": set()}
+    scores = {"current": 0.2, "no_count": 0.5, "market_only": 0.5}
+
+    def fake_calibrated(name, model, d, size, cols=None):
+        seen["fit"] |= set(d["window_ts"])
+        return clone.ModelPolicy(name, None, 0.5, size, [], cols=cols)
+
+    def fake_simulate(pol, d, **kw):
+        seen["val"] |= set(d["window_ts"])
+        return None, pd.DataFrame({"name": [pol.name]})
+
+    monkeypatch.setattr(clone, "_calibrated", fake_calibrated)
+    monkeypatch.setattr(clone, "simulate", fake_simulate)
+    monkeypatch.setattr(clone, "fit_size_model", lambda acts, m: clone.SizeModel(None, 1.0, 0, 1, {}))
+    monkeypatch.setattr(clone, "closed_loop_f1", lambda d, log: scores[log["name"].iat[0]])
+    best, val = clone.choose_variant(ds)
+    wins = sorted(ds["window_ts"].unique())
+    assert seen["fit"] == set(wins[:80]) and seen["val"] == set(wins[80:])   # chronological, disjoint
+    assert val == scores and best == "no_count"                              # tie -> earlier variant
+
+
+def test_variant_selection_skipped_with_too_few_windows():
+    assert clone.choose_variant(_variant_ds(30)) == ("current", {})
+
+
+def test_policy_uses_only_its_variant_columns():
+    class M:
+        def predict_proba(self, X):
+            assert list(X.columns) == clone.VARIANTS["market_only"]
+            return np.tile([0.0, 1.0], (len(X), 1))
+    pol = clone.ModelPolicy("p", M(), 0.5, {}, ["BUY_Up", clone.NONE], cols=clone.VARIANTS["market_only"])
+    X = pd.DataFrame({c: [0.0] for c in clone.X_COLS})
+    assert pol.decide(X)[0] == clone.NONE
+
+
 # ------------------------------------------------------------------ maker: symmetric quoting labels
 
 def _slots(rows):

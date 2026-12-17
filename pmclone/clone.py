@@ -22,6 +22,14 @@ from .polymarket import WINDOW, Market, taker_fee
 
 POS_FEATURES = ["pos_up", "pos_down", "n_actions"]
 X_COLS = FEATURES + POS_FEATURES
+# feature-set variants for the policy, chosen per wallet on a validation split of the training windows
+VARIANTS = {
+    "current": X_COLS,                                   # market + position + action count
+    "no_count": FEATURES + ["pos_up", "pos_down"],       # (a) drop the action count, keep position
+    "market_only": list(FEATURES),                       # (b) drop position and action count
+}
+VAL_FRAC = 0.2       # last 20% of training windows (chronological) used to choose the variant
+MIN_VAL_WINDOWS = 20
 ACTIONS = ["BUY_Up", "BUY_Down", "SELL_Up", "SELL_Down"]
 NONE = "NONE"
 
@@ -128,6 +136,7 @@ class ModelPolicy:
     size_usdc: dict
     classes: list
     sizer: SizeModel | None = None   # None -> fixed median size per action
+    cols: list = field(default_factory=lambda: list(X_COLS))
 
     def sizes(self, X: pd.DataFrame, actions) -> np.ndarray:
         if self.sizer is not None:
@@ -135,7 +144,7 @@ class ModelPolicy:
         return np.array([self.size_usdc.get(a, 0.0) for a in actions], dtype=float)
 
     def decide(self, X: pd.DataFrame) -> np.ndarray:
-        P = self.model.predict_proba(X[X_COLS])
+        P = self.model.predict_proba(X[self.cols])
         ci = {c: i for i, c in enumerate(self.classes)}
         p_none = P[:, ci[NONE]] if NONE in ci else np.zeros(len(X))
         act_cols = [c for c in self.classes if c != NONE]
@@ -166,13 +175,14 @@ class FavoritePolicy:
         return np.array([self.size_usdc.get(a, 0.0) for a in actions], dtype=float)
 
 
-def _calibrated(name: str, model, ds: pd.DataFrame, size: dict) -> ModelPolicy:
+def _calibrated(name: str, model, ds: pd.DataFrame, size: dict, cols: list | None = None) -> ModelPolicy:
     """Fit `model` and pick the threshold so the policy acts as often as the wallet.
 
     Out-of-fold probabilities (grouped by window) are used: in-sample ones are
     over-confident and would make the clone too passive on new data.
     """
-    X, y = ds[X_COLS], ds["label"].to_numpy()
+    cols = list(cols or X_COLS)
+    X, y = ds[cols], ds["label"].to_numpy()
     model.fit(X, y)
     classes = list(model.classes_)
     act_rate = (y != NONE).mean()
@@ -183,7 +193,7 @@ def _calibrated(name: str, model, ds: pd.DataFrame, size: dict) -> ModelPolicy:
     else:
         p_none = model.predict_proba(X)[:, classes.index(NONE)] if NONE in classes else np.zeros(len(X))
     threshold = float(np.quantile(1 - p_none, 1 - act_rate)) if 0 < act_rate < 1 else 0.5
-    return ModelPolicy(name, model, threshold, size, classes)
+    return ModelPolicy(name, model, threshold, size, classes, cols=cols)
 
 
 @dataclass
@@ -193,6 +203,8 @@ class TrainResult:
     rules_side: str = ""
     importance: dict = field(default_factory=dict)
     notes: list = field(default_factory=list)
+    variant: str = "current"
+    val_f1: dict = field(default_factory=dict)   # variant -> closed-loop F1 on the validation windows
 
     @property
     def size_usdc(self):
@@ -217,19 +229,73 @@ def drop_rare_actions(ds: pd.DataFrame, min_count: int = MIN_CLASS_COUNT) -> tup
                 + ", ".join(f"{a} ({counts[a]})" for a in rare) + "."]
 
 
-def train(ds: pd.DataFrame, step: int = 5, min_actions: int = 30) -> TrainResult:
+def _hgb():
+    return HistGradientBoostingClassifier(max_iter=300, learning_rate=0.05, max_leaf_nodes=31,
+                                          l2_regularization=1.0, random_state=0)
+
+
+def closed_loop_f1(ds: pd.DataFrame, sim_log: pd.DataFrame) -> float:
+    """Action F1 (±1 slot) of a simulated clone's own actions vs the wallet's labels in `ds`."""
+    t = ds.sort_values(["window_ts", "t"])
+    ar = t["label"].to_numpy() != NONE
+    ac = closed_loop_flags(t, sim_log)
+
+    def near(flags):
+        return (pd.Series(flags.astype(float), index=t.index).groupby(t["window_ts"].to_numpy())
+                .transform(lambda s: s.rolling(3, center=True, min_periods=1).max()).to_numpy() > 0)
+
+    p = (ac & near(ar)).sum() / max(ac.sum(), 1)
+    r = (ar & near(ac)).sum() / max(ar.sum(), 1)
+    return float(2 * p * r / (p + r)) if p + r > 0 else 0.0
+
+
+def choose_variant(ds: pd.DataFrame, min_actions: int = 30, val_frac: float = VAL_FRAC,
+                   variants: dict = VARIANTS) -> tuple[str, dict]:
+    """Pick the feature set by closed-loop F1 on the last `val_frac` of the TRAINING windows.
+
+    Each variant is fitted on the earlier training windows only and simulated on the
+    later ones trading on its own position; the test set is never touched. Ties keep
+    the earlier (current) variant.
+    """
+    wins = np.sort(ds["window_ts"].unique())
+    n_val = int(round(len(wins) * val_frac))
+    if n_val < MIN_VAL_WINDOWS or len(wins) - n_val < MIN_VAL_WINDOWS:
+        return "current", {}
+    cut = wins[-n_val]
+    fit, val = ds[ds["window_ts"] < cut], ds[ds["window_ts"] >= cut]
+    fit, _ = drop_rare_actions(fit)
+    acts = fit[fit.label != NONE]
+    if acts.empty or (val.label != NONE).sum() == 0:
+        return "current", {}
+    size = acts.groupby("label")["label_usdc"].median().to_dict()
+    sizer = fit_size_model(acts, min_actions)
+    scores = {}
+    for name, cols in variants.items():
+        pol = _calibrated(name, _hgb(), fit, size, cols)
+        pol = replace(pol, sizer=sizer if sizer.model is not None else None)
+        _, log = simulate(pol, val)
+        scores[name] = closed_loop_f1(val, log)
+    best = max(scores, key=lambda k: scores[k])   # max keeps the first on ties
+    return best, scores
+
+
+def train(ds: pd.DataFrame, step: int = 5, min_actions: int = 30, select: bool = True) -> TrainResult:
+    variant, val_f1 = choose_variant(ds, min_actions) if select else ("current", {})
+    cols = VARIANTS[variant]
     ds, notes = drop_rare_actions(ds)
-    X, y = ds[X_COLS], ds["label"].to_numpy()
+    if val_f1:
+        notes.append("Feature set chosen on the last 20% of training windows (closed-loop F1): "
+                     + ", ".join(f"{k} {v:.2f}" for k, v in val_f1.items()) + f" -> {variant}.")
+    X, y = ds[cols], ds["label"].to_numpy()
     acts = ds[ds.label != NONE]
     size = acts.groupby("label")["label_usdc"].median().to_dict()
     leaf = max(20, len(ds) // 300)
 
-    clone_median = _calibrated("clone_median", HistGradientBoostingClassifier(
-        max_iter=300, learning_rate=0.05, max_leaf_nodes=31, l2_regularization=1.0, random_state=0), ds, size)
+    clone_median = _calibrated("clone_median", _hgb(), ds, size, cols)
     sizer = fit_size_model(acts, min_actions)
     # same decisions, conditional size (falls back to the median below min_actions)
     clone = replace(clone_median, name="clone", sizer=sizer if sizer.model is not None else None)
-    rules = _calibrated("rules", DecisionTreeClassifier(max_depth=4, min_samples_leaf=leaf, random_state=0), ds, size)
+    rules = _calibrated("rules", DecisionTreeClassifier(max_depth=4, min_samples_leaf=leaf, random_state=0), ds, size, cols)
 
     # baseline: typical first-entry time of the wallet, snapped to the decision grid
     first = acts.groupby("window_ts")["secs_left"].max()
@@ -244,12 +310,12 @@ def train(ds: pd.DataFrame, step: int = 5, min_actions: int = 30) -> TrainResult
     rules_side = ""
     if acts["label"].nunique() > 1:
         t_side = DecisionTreeClassifier(max_depth=3, min_samples_leaf=max(10, len(acts) // 100), random_state=0)
-        t_side.fit(acts[X_COLS], acts["label"])
-        rules_side = export_text(t_side, feature_names=X_COLS, decimals=3, show_weights=False)
-    imp = dict(sorted(zip(X_COLS, t_when.feature_importances_), key=lambda kv: -kv[1]))
+        t_side.fit(acts[cols], acts["label"])
+        rules_side = export_text(t_side, feature_names=cols, decimals=3, show_weights=False)
+    imp = dict(sorted(zip(cols, t_when.feature_importances_), key=lambda kv: -kv[1]))
     return TrainResult({"clone": clone, "clone_median": clone_median, "rules": rules, "baseline": baseline},
-                       rules_when=export_text(t_when, feature_names=X_COLS, decimals=3),
-                       rules_side=rules_side, importance=imp, notes=notes)
+                       rules_when=export_text(t_when, feature_names=cols, decimals=3),
+                       rules_side=rules_side, importance=imp, notes=notes, variant=variant, val_f1=val_f1)
 
 
 def simulate(policy, ds: pd.DataFrame, fill: str = "taker", slippage: float = 0.01,
