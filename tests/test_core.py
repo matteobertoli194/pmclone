@@ -271,3 +271,58 @@ def test_offset_reference_is_lower_than_typical_bid():
     off = maker.offset_reference(q, 0.75)
     assert off > np.median(q["side_px"] - q["price"])            # deeper than the median offset
     assert off == pytest.approx(np.quantile([0.01, 0.02, 0.05, 0.10], 0.75))
+
+
+# ------------------------------------------------------------------ batch
+
+def test_count_actions_and_characteristics():
+    from pmclone import batch
+    t = trades([[T0 + 10, "BUY", "Up", 0.9, 1, True], [T0 + 12, "BUY", "Up", 0.9, 1, True],   # same slot
+                [T0 + 200, "BUY", "Down", 0.2, 5, True], [T0 - 100, "BUY", "Up", 0.5, 1, True]])  # last one too early
+    assert batch.count_actions(t) == 2
+    c = batch.characteristics(t, n_windows_total=10)
+    assert c["actions"] == 2 and c["participation"] == 0.1 and c["entry_secs_left"] == 290
+    assert batch.style_label({"avg_buy_price": 0.9, "entry_secs_left": 40}) == "favourite buyer, late entry"
+
+
+def test_predictors_are_holm_corrected_and_keep_failed_rows():
+    from pmclone import batch
+    rng = np.random.default_rng(0)
+    n = 20
+    df = pd.DataFrame({c: rng.normal(size=n) for c in batch.PREDICTORS})
+    df["f1"] = df["entry_secs_left"] * -0.5 + rng.normal(0, 0.1, n)
+    df["status"] = "ok"
+    df.loc[0, "status"] = "failed: x"
+    r = batch.predictors_of_fidelity(df)
+    assert r.iloc[0]["characteristic"] == "entry_secs_left" and r.iloc[0]["n"] == n - 1
+    assert (r["p_holm"] >= r["p"]).all() and r["p_holm"].is_monotonic_increasing
+
+
+def test_predictors_with_too_few_wallets_is_empty_not_an_error():
+    from pmclone import batch
+    df = pd.DataFrame({c: [1.0, 2.0] for c in batch.PREDICTORS} | {"f1": [0.1, 0.2], "status": ["ok", "ok"]})
+    assert batch.predictors_of_fidelity(df).empty
+
+
+def test_rare_actions_are_relabelled_not_crashing():
+    ds = pd.DataFrame({"label": ["NONE"] * 50 + ["BUY_Up"] * 10 + ["SELL_Down"],
+                       "label_usdc": [0.0] * 50 + [1.0] * 10 + [3.0]})
+    out, notes = clone.drop_rare_actions(ds, 5)
+    assert (out["label"] == "SELL_Down").sum() == 0 and (out["label"] == "BUY_Up").sum() == 10
+    assert out["label_usdc"].iloc[-1] == 0 and "SELL_Down (1)" in notes[0]
+
+
+def test_distribution_counts_with_a_failed_row():
+    from pmclone import batch
+    df = pd.DataFrame([
+        {"id": "T01", "status": "ok", "style": "s", "f1": 0.5, "f1_gain": 0.4, "beats_baseline": True,
+         "pnl_diff_significant": False, "real_edge_significant": False, "too_passive_or_undersized": False,
+         "real_pnl": 1.0, "clone_pnl": 1.0},
+        {"id": "T02", "status": "ok", "style": "s", "f1": 0.3, "f1_gain": 0.0, "beats_baseline": False,
+         "pnl_diff_significant": True, "real_edge_significant": True, "too_passive_or_undersized": True,
+         "real_pnl": 2.0, "clone_pnl": -1.0},
+        {"id": "T03", "status": "failed: x", "style": "s"}])
+    d = batch.distribution(df)
+    assert d["wallets"] == 3 and d["analysed"] == 2 and d["failed"] == 1
+    assert d["pnl_compatible_n"] == 1 and d["beats_baseline_n"] == 1 and d["passive_n"] == 1
+    assert d["beats_baseline_share_of_all"] == pytest.approx(1 / 3)

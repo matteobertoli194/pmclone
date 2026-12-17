@@ -192,13 +192,33 @@ class TrainResult:
     rules_when: str = ""
     rules_side: str = ""
     importance: dict = field(default_factory=dict)
+    notes: list = field(default_factory=list)
 
     @property
     def size_usdc(self):
         return self.policies["clone"].size_usdc
 
 
+MIN_CLASS_COUNT = 5  # actions seen fewer times than this in training are too rare to learn
+
+
+def drop_rare_actions(ds: pd.DataFrame, min_count: int = MIN_CLASS_COUNT) -> tuple[pd.DataFrame, list[str]]:
+    """Relabel action types with fewer than `min_count` training examples as NONE.
+
+    One or two examples can't be learned, and they break stratified splits inside
+    the classifier (e.g. a wallet that sold Down once in a week)."""
+    counts = ds["label"].value_counts()
+    rare = [a for a, n in counts.items() if a != NONE and n < min_count]
+    if not rare:
+        return ds, []
+    ds = ds.copy()
+    ds.loc[ds["label"].isin(rare), ["label", "label_usdc"]] = [NONE, 0.0]
+    return ds, [f"Ignored action types too rare to learn (< {min_count} training examples): "
+                + ", ".join(f"{a} ({counts[a]})" for a in rare) + "."]
+
+
 def train(ds: pd.DataFrame, step: int = 5, min_actions: int = 30) -> TrainResult:
+    ds, notes = drop_rare_actions(ds)
     X, y = ds[X_COLS], ds["label"].to_numpy()
     acts = ds[ds.label != NONE]
     size = acts.groupby("label")["label_usdc"].median().to_dict()
@@ -229,7 +249,7 @@ def train(ds: pd.DataFrame, step: int = 5, min_actions: int = 30) -> TrainResult
     imp = dict(sorted(zip(X_COLS, t_when.feature_importances_), key=lambda kv: -kv[1]))
     return TrainResult({"clone": clone, "clone_median": clone_median, "rules": rules, "baseline": baseline},
                        rules_when=export_text(t_when, feature_names=X_COLS, decimals=3),
-                       rules_side=rules_side, importance=imp)
+                       rules_side=rules_side, importance=imp, notes=notes)
 
 
 def simulate(policy, ds: pd.DataFrame, fill: str = "taker", slippage: float = 0.01,

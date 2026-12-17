@@ -50,29 +50,54 @@ def fmt_period(start: int, end: int) -> str:
             f"{datetime.fromtimestamp(end + WINDOW, timezone.utc):%Y-%m-%d %H:%M} UTC")
 
 
+@dataclass
+class Context:
+    """Market data for one period, shared by every wallet analysed over it."""
+    start: int
+    end: int
+    markets: dict
+    btc: BtcSeries
+    tapes: dict
+
+    @classmethod
+    def load(cls, start: int, end: int, workers: int = 8, log: Callable[[str], None] = print) -> "Context":
+        windows = list(range(start, end + 1, WINDOW))
+        markets = fetch_markets(windows, workers)
+        log(f"{len(markets)}/{len(windows)} markets found")
+        btc = BtcSeries(start - 3600, end + WINDOW + 60, workers)
+        log("BTC 1s prices loaded")
+        tapes = fetch_tapes(markets, workers,
+                            progress=lambda i, n: log(f"market tapes {i}/{n}") if i % 250 == 0 or i == n else None)
+        return cls(start, end, markets, btc, tapes)
+
+
 def analyze(wallet: str, days: float = 3, end: int | None = None, step: int = 5, mode: str = "auto",
             fill: str = "auto", slippage: float = 0.01, queue: str = "back", test_frac: float = 0.3,
             boot: int = 1000, workers: int = 8, pair_cap: float = 0.97, passive_windows: float = 0.5,
             passive_volume: float = 0.25, maker_ref: str = "model", ref_quantile: float = 0.75,
-            log: Callable[[str], None] = print) -> Result:
-    user, name = resolve_wallet(wallet)
-    start, end = period_bounds(days, end)
+            log: Callable[[str], None] = print, ctx: Context | None = None,
+            trades: pd.DataFrame | None = None, name: str | None = None) -> Result:
+    """Full analysis of one wallet. `ctx` (shared market data) and `trades` (the wallet's
+    raw fills) can be passed in to avoid re-loading them, e.g. in batch mode."""
+    if ctx is not None:
+        start, end = ctx.start, ctx.end
+        user = wallet.lower()
+    else:
+        user, name = resolve_wallet(wallet)
+        start, end = period_bounds(days, end)
     period = fmt_period(start, end)
     log(f"wallet {name or ''} {user} · {period}")
 
-    trades = fetch_user_trades(user, start - 3600, end + WINDOW)
+    if trades is None:
+        trades = fetch_user_trades(user, start - 3600, end + WINDOW)
     if trades.empty or not ((trades.window_ts >= start) & (trades.window_ts <= end)).any():
         raise ValueError("No BTC 5-minute trades in this period. Try more --days, or check the wallet trades these markets.")
     trades = trades[(trades.window_ts >= start) & (trades.window_ts <= end)].reset_index(drop=True)
     log(f"{len(trades)} fills in {trades.window_ts.nunique()} windows")
 
-    windows = list(range(start, end + 1, WINDOW))
-    markets = fetch_markets(windows, workers)
-    log(f"{len(markets)}/{len(windows)} markets found")
-    btc = BtcSeries(start - 3600, end + WINDOW + 60, workers)
-    log("BTC 1s prices loaded")
-    tapes = fetch_tapes(markets, workers,
-                        progress=lambda i, n: log(f"market tapes {i}/{n}") if i % 250 == 0 or i == n else None)
+    if ctx is None:
+        ctx = Context.load(start, end, workers, log)
+    markets, btc, tapes = ctx.markets, ctx.btc, ctx.tapes
 
     trades = analysis.add_fees(trades, markets)
     trades = analysis.enrich_trades(trades, tapes, btc)
@@ -125,6 +150,7 @@ def analyze(wallet: str, days: float = 3, end: int | None = None, step: int = 5,
             res.notes.append("Too few actions to train a clone: try more days.")
             return res
         tr = clone.train(train, step=step)
+        res.notes += tr.notes
         frames = {}
         for pname, pol in tr.policies.items():
             res.sims[pname], res.sim_logs[pname] = clone.simulate(pol, test, fill=fill, slippage=slippage)

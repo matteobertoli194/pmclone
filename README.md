@@ -50,6 +50,7 @@ pip install -e .
 pmclone ui                           # web app
 pmclone analyze <username> --days 7  # one trader → HTML report in reports/
 pmclone scan --days 3                # find and rank BTC 5m traders
+pmclone batch --days 7 --top 30      # clone the top 30 takers, compare fidelity across them
 ```
 
 `analyze` accepts a username, a `polymarket.com/@name` URL or a `0x…` address. The first run on a new period
@@ -121,6 +122,7 @@ pmclone/
   clone.py       taker policy, baselines, bootstrap evaluation
   maker.py       maker quoting policy and tape-replay fills
   scan.py        wallet discovery and ranking
+  batch.py       clone many takers, cross-wallet fidelity statistics (anonymised)
   pipeline.py    end-to-end analysis used by CLI and app
   report.py      charts and HTML report
   app.py         Streamlit web app

@@ -81,6 +81,18 @@ def cmd_scan(a):
     return 0
 
 
+def cmd_batch(a):
+    from .batch import run
+
+    out = run(days=a.days, top=a.top, min_actions=a.min_actions, end=a.end, boot=a.boot, workers=a.workers,
+              out=a.out, log=log)
+    d = json.loads((out / "summary.json").read_text())["distribution"]
+    print(json.dumps({k: v for k, v in d.items() if k not in ("best", "worst")}, indent=2))
+    if a.open:
+        subprocess.run(["open", str(out / "report.html")], check=False)
+    return 0
+
+
 def cmd_ui(a):
     app = Path(__file__).with_name("app.py")
     return subprocess.call([sys.executable, "-m", "streamlit", "run", str(app), "--server.headless", "false"])
@@ -89,7 +101,7 @@ def cmd_ui(a):
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     # backwards compatible: `pmclone 0x...` == `pmclone analyze 0x...`
-    if argv and argv[0] not in {"analyze", "scan", "ui", "-h", "--help"}:
+    if argv and argv[0] not in {"analyze", "scan", "batch", "ui", "-h", "--help"}:
         argv = ["analyze"] + argv
 
     ap = argparse.ArgumentParser(prog="pmclone", description="Analyse and clone Polymarket BTC 5-minute traders.")
@@ -133,6 +145,17 @@ def main(argv=None):
     sc.add_argument("--out", type=Path, default=ROOT / "reports")
     sc.add_argument("--workers", type=int, default=8)
     sc.set_defaults(fn=cmd_scan)
+
+    bt = sub.add_parser("batch", help="clone the top N taker wallets and compare fidelity across them")
+    bt.add_argument("--days", type=float, default=7)
+    bt.add_argument("--top", type=int, default=30)
+    bt.add_argument("--min-actions", type=int, default=100)
+    bt.add_argument("--end", type=int, default=None)
+    bt.add_argument("--boot", type=int, default=1000)
+    bt.add_argument("--out", type=Path, default=None)
+    bt.add_argument("--open", action="store_true")
+    bt.add_argument("--workers", type=int, default=8)
+    bt.set_defaults(fn=cmd_batch)
 
     ui = sub.add_parser("ui", help="launch the web app")
     ui.set_defaults(fn=cmd_ui)
