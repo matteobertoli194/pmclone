@@ -41,9 +41,10 @@ PCT = {"participation", "roi_on_buys", "win_rate_windows", "taker_frac", "sell_f
        "proxy_accuracy"}
 
 TAKER_ROWS = [
-    ("f1_pm1", "Overall fidelity (action F1, ±1 slot)", "{:.0%}"),
-    ("precision_pm1", "Clone actions the wallet really took (±1 slot)", "{:.0%}"),
-    ("recall_pm1", "Wallet actions the clone reproduced (±1 slot)", "{:.0%}"),
+    ("f1_closed", "Fidelity: action F1 of the clone trading on its own (±1 slot)", "{:.0%}"),
+    ("precision_closed", "Clone actions the wallet really took (±1 slot)", "{:.0%}"),
+    ("recall_closed", "Wallet actions the clone reproduced (±1 slot)", "{:.0%}"),
+    ("f1_pm1", "Timing given the bot's real history (open-loop F1)", "{:.0%}"),
     ("window_overlap", "Overlap of windows traded", "{:.0%}"),
     ("same_action", "Same action when both act", "{:.0%}"),
     ("direction_agreement", "Same net direction", "{:.0%}"),

@@ -111,10 +111,41 @@ def test_f1_with_tolerance():
     a = {"pred": np.array([2]), "real": np.array([2]), "tp": np.array([1]), "tp1": np.array([2]),
          "tp1r": np.array([2]), "same": np.array([1]), "traded_real": np.array([True]),
          "traded_clone": np.array([True]), "dir_ok": np.array([1.0]), "pnl_real": np.array([1.0]),
-         "pnl_clone": np.array([1.0]), "vol_real": np.array([10.0]), "vol_clone": np.array([2.0])}
+         "pnl_clone": np.array([1.0]), "vol_real": np.array([10.0]), "vol_clone": np.array([2.0]),
+         "cl_pred": np.array([0]), "cl_tp1": np.array([0]), "cl_tp1r": np.array([0])}
     m = clone._metrics(a)
+    assert m["f1_closed"] == 0.0  # the clone never acted on its own
     assert m["precision"] == 0.5 and m["precision_pm1"] == 1.0 and m["f1_pm1"] == 1.0
     assert m["volume_ratio"] == pytest.approx(0.2) and m["windows_ratio"] == 1.0
+
+
+class _AlwaysBuyUp:
+    def decide(self, X):
+        return np.full(len(X), "BUY_Up", dtype=object)
+
+
+def _frame(sim_log):
+    test = pd.DataFrame({"window_ts": T0, "t": [T0 + 0, T0 + 5, T0 + 10, T0 + 15],
+                         "label": ["BUY_Up", clone.NONE, clone.NONE, "BUY_Up"]})
+    sim = pd.DataFrame({"clone_actions": [len(sim_log)], "clone_up": [1.0], "clone_down": [0.0],
+                        "clone_pnl": [0.0], "clone_volume": [1.0]}, index=pd.Index([T0], name="window_ts"))
+    real = pd.DataFrame({"n_fills": [2], "shares_up": [2.0], "shares_down": [0.0], "pnl": [0.0],
+                         "volume_usdc": [1.0]}, index=[T0])
+    f = clone.window_frame(_AlwaysBuyUp(), test, sim, real, sim_log)
+    return clone._metrics({c: f[c].to_numpy() for c in f.columns})
+
+
+def test_closed_loop_f1_uses_the_clones_own_actions():
+    # open-loop the policy acts at every slot; closed-loop it acted only where the log says
+    m = _frame(pd.DataFrame({"window_ts": [T0], "t": [T0 + 15]}))
+    assert m["f1_pm1"] == pytest.approx(2 * 1 * 1 / 2)          # 4 preds all within ±1 of a real action
+    assert m["precision_closed"] == 1.0 and m["recall_closed"] == 0.5
+    assert m["f1_closed"] == pytest.approx(2 / 3)
+
+
+def test_closed_loop_f1_is_zero_when_the_clone_never_trades():
+    m = _frame(pd.DataFrame(columns=["window_ts", "t"]))
+    assert m["f1_pm1"] > 0.9 and m["f1_closed"] == 0.0
 
 
 # ------------------------------------------------------------------ maker: symmetric quoting labels
@@ -316,9 +347,11 @@ def test_distribution_counts_with_a_failed_row():
     from pmclone import batch
     df = pd.DataFrame([
         {"id": "T01", "status": "ok", "style": "s", "f1": 0.5, "f1_gain": 0.4, "beats_baseline": True,
+         "f1_open": 0.8, "beats_baseline_open": True, "self_start_gap": 0.3, "windows_ratio": 1.0,
          "pnl_diff_significant": False, "real_edge_significant": False, "too_passive_or_undersized": False,
          "real_pnl": 1.0, "clone_pnl": 1.0},
         {"id": "T02", "status": "ok", "style": "s", "f1": 0.3, "f1_gain": 0.0, "beats_baseline": False,
+         "f1_open": 0.9, "beats_baseline_open": True, "self_start_gap": 0.6, "windows_ratio": 0.0,
          "pnl_diff_significant": True, "real_edge_significant": True, "too_passive_or_undersized": True,
          "real_pnl": 2.0, "clone_pnl": -1.0},
         {"id": "T03", "status": "failed: x", "style": "s"}])
@@ -326,3 +359,4 @@ def test_distribution_counts_with_a_failed_row():
     assert d["wallets"] == 3 and d["analysed"] == 2 and d["failed"] == 1
     assert d["pnl_compatible_n"] == 1 and d["beats_baseline_n"] == 1 and d["passive_n"] == 1
     assert d["beats_baseline_share_of_all"] == pytest.approx(1 / 3)
+    assert d["beats_baseline_open_n"] == 2 and d["f1_open_median"] == pytest.approx(0.85)

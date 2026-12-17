@@ -154,7 +154,7 @@ def analyze(wallet: str, days: float = 3, end: int | None = None, step: int = 5,
         frames = {}
         for pname, pol in tr.policies.items():
             res.sims[pname], res.sim_logs[pname] = clone.simulate(pol, test, fill=fill, slippage=slippage)
-            frames[pname] = clone.window_frame(pol, test, res.sims[pname], win)
+            frames[pname] = clone.window_frame(pol, test, res.sims[pname], win, res.sim_logs[pname])
         res.policy = tr
         res.eval = clone.compare(frames, n_boot=boot, passive_windows=passive_windows, passive_volume=passive_volume)
         res.test_actions = test.loc[test.label != clone.NONE, ["window_ts", "t", "label", "label_usdc"]]

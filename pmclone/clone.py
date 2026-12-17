@@ -310,26 +310,42 @@ def simulate(policy, ds: pd.DataFrame, fill: str = "taker", slippage: float = 0.
     return res, pd.DataFrame(log, columns=["window_ts", "t", "action", "price", "shares", "usdc", "fee"])
 
 
-def window_frame(policy, test: pd.DataFrame, sim: pd.DataFrame, real_win: pd.DataFrame) -> pd.DataFrame:
+def closed_loop_flags(t: pd.DataFrame, sim_log: pd.DataFrame) -> np.ndarray:
+    """True at the slots of `t` where the simulated clone (own position) actually acted."""
+    if sim_log is None or not len(sim_log):
+        return np.zeros(len(t), dtype=bool)
+    acted = pd.MultiIndex.from_frame(sim_log[["window_ts", "t"]])
+    return pd.MultiIndex.from_frame(t[["window_ts", "t"]]).isin(acted)
+
+
+def window_frame(policy, test: pd.DataFrame, sim: pd.DataFrame, real_win: pd.DataFrame,
+                 sim_log: pd.DataFrame) -> pd.DataFrame:
     """Per-window fidelity counts for one policy on the test windows.
 
-    Timing metrics are open-loop (the policy sees the wallet's real position at
-    every slot); traded windows, direction and PnL come from the closed-loop
-    simulation (the policy trades on its own position).
+    Two timing measures:
+    - closed-loop (cl_*): the clone's own simulated actions, where it trades on its
+      own position and action count. This is what the clone really does.
+    - open-loop (tp1/tp1r/pred): the policy's decision at every slot given the
+      wallet's REAL position and action count so far ("timing given the bot's
+      real history"). It can be high while the clone never starts trading.
+    Traded windows, direction and PnL come from the closed-loop simulation.
     """
     t = test.sort_values(["window_ts", "t"])
     y = t["label"].to_numpy()
     pred = policy.decide(t)
     ar, ap = y != NONE, pred != NONE
+    ac = closed_loop_flags(t, sim_log)
     # tolerant timing: a real action within +-1 slot, never across windows
     def near(flags):
         return (pd.Series(flags.astype(float), index=t.index).groupby(t["window_ts"].to_numpy())
                 .transform(lambda s: s.rolling(3, center=True, min_periods=1).max()).to_numpy() > 0)
 
+    near_ar = near(ar)
     g = pd.DataFrame({"w": t["window_ts"].to_numpy(), "real": ar, "pred": ap, "tp": ar & ap,
-                      "tp1": ap & near(ar),      # clone actions with a real action within +-1 slot
+                      "tp1": ap & near_ar,       # clone actions with a real action within +-1 slot
                       "tp1r": ar & near(ap),     # real actions with a clone action within +-1 slot
-                      "same": ar & ap & (pred == y)}).groupby("w").sum()
+                      "same": ar & ap & (pred == y),
+                      "cl_pred": ac, "cl_tp1": ac & near_ar, "cl_tp1r": ar & near(ac)}).groupby("w").sum()
     f = g.reindex(sim.index).fillna(0)
     real = real_win.reindex(sim.index)
     f["traded_real"] = real["n_fills"].fillna(0).to_numpy() > 0
@@ -345,7 +361,7 @@ def window_frame(policy, test: pd.DataFrame, sim: pd.DataFrame, real_win: pd.Dat
     return f
 
 
-METRICS = ["volume", "volume_ratio", "windows_ratio", "f1_pm1", "recall_pm1", "window_overlap", "precision_pm1", "precision", "recall", "same_action", "direction_agreement",
+METRICS = ["volume", "volume_ratio", "windows_ratio", "f1_closed", "precision_closed", "recall_closed", "f1_pm1", "recall_pm1", "window_overlap", "precision_pm1", "precision", "recall", "same_action", "direction_agreement",
            "windows_traded", "pnl", "pnl_corr"]
 
 
@@ -358,7 +374,12 @@ def _metrics(a: dict, idx=None) -> dict:
     corr = float(np.corrcoef(pr, pc)[0, 1]) if pr.std() > 0 and pc.std() > 0 else np.nan
     p1 = s("tp1").sum() / max(pred, 1)
     r1 = s("tp1r").sum() / max(real, 1)
+    pc1 = s("cl_tp1").sum() / max(s("cl_pred").sum(), 1)
+    rc1 = s("cl_tp1r").sum() / max(real, 1)
     return {
+        "f1_closed": 2 * pc1 * rc1 / (pc1 + rc1) if pc1 + rc1 > 0 else 0.0,
+        "precision_closed": pc1,
+        "recall_closed": rc1,
         "f1_pm1": 2 * p1 * r1 / (p1 + r1) if p1 + r1 > 0 else 0.0,
         "recall_pm1": r1,
         "window_overlap": (tr & tc).sum() / max((tr | tc).sum(), 1),
@@ -427,7 +448,7 @@ def compare(frames: dict[str, pd.DataFrame], n_boot: int = 1000, seed: int = 0,
         if k == "clone":
             continue
         out["diff"][f"clone-{k}"] = {m: (point["clone"][m] - point[k][m], *_ci(col("clone", m) - col(k, m)))
-                                     for m in ("f1_pm1", "window_overlap", "precision_pm1", "recall_pm1", "pnl",
+                                     for m in ("f1_closed", "f1_pm1", "window_overlap", "precision_pm1", "recall_pm1", "pnl",
                                                "volume")}
     out["diff"]["clone-real"] = {"pnl": (point["clone"]["pnl"] - point["clone"]["pnl_real"],
                                          *_ci(col("clone", "pnl") - col("clone", "pnl_real")))}
@@ -465,15 +486,22 @@ def verdict(c: dict) -> list[str]:
         d = c["diff"].get(f"clone-{other}")
         if not d:
             continue
-        s = _sig(d["f1_pm1"])
-        pts = d["f1_pm1"][0] * 100
+        s = _sig(d["f1_closed"])
+        pts = d["f1_closed"][0] * 100
         if s > 0:
-            v.append(f"Fidelity: the clone reproduces the wallet's actions better than {label}: "
+            v.append(f"Fidelity: trading on its own, the clone reproduces the wallet's actions better than {label}: "
                      f"+{pts:.0f} F1 points (timing ±1 slot), significant.")
         elif s < 0:
-            v.append(f"Fidelity: the clone imitates the wallet WORSE than {label} ({pts:+.0f} points, significant).")
+            v.append(f"Fidelity: trading on its own, the clone imitates the wallet WORSE than {label} "
+                     f"({pts:+.0f} points, significant).")
         else:
-            v.append(f"Fidelity: no significant difference vs {label} ({pts:+.0f} points).")
+            v.append(f"Fidelity: trading on its own, no significant difference vs {label} ({pts:+.0f} points).")
+    pc = c["policies"]["clone"]
+    gap = pc["f1_pm1"][0] - pc["f1_closed"][0]
+    if gap > 0.15:
+        v.append(f"Self-start gap: given the wallet's real history the clone times actions with F1 "
+                 f"{pc['f1_pm1'][0]:.2f}, but trading on its own only {pc['f1_closed'][0]:.2f}. "
+                 "It has learned to continue the wallet's activity more than to start it.")
     d = c["diff"].get("clone-clone_median")
     if d:
         p_new, p_old = c["policies"]["clone"], c["policies"]["clone_median"]

@@ -158,15 +158,23 @@ def _row(rid: str, e: dict, res=None, err: str | None = None) -> dict:
         return row
     ev = res.eval
     pc, pb = ev["policies"]["clone"], ev["policies"]["baseline"]
-    g = ev["diff"]["clone-baseline"]["f1_pm1"]
+    g = ev["diff"]["clone-baseline"]["f1_closed"]
+    go = ev["diff"]["clone-baseline"]["f1_pm1"]
     d = ev["diff"]["clone-real"]["pnl"]
     rp = ev["real"]["pnl"]
     row.update({
         "test_windows": ev["n_windows"],
-        "f1": pc["f1_pm1"][0], "f1_lo": pc["f1_pm1"][1], "f1_hi": pc["f1_pm1"][2],
-        "f1_baseline": pb["f1_pm1"][0],
+        # main metric: closed-loop F1 (the clone trading on its own position and history)
+        "f1": pc["f1_closed"][0], "f1_lo": pc["f1_closed"][1], "f1_hi": pc["f1_closed"][2],
+        "f1_baseline": pb["f1_closed"][0],
         "f1_gain": g[0], "f1_gain_lo": g[1], "f1_gain_hi": g[2],
         "beats_baseline": bool(g[1] > 0),
+        # secondary: open-loop F1 = timing given the bot's real history
+        "f1_open": pc["f1_pm1"][0], "f1_open_lo": pc["f1_pm1"][1], "f1_open_hi": pc["f1_pm1"][2],
+        "f1_open_baseline": pb["f1_pm1"][0],
+        "f1_open_gain": go[0], "f1_open_gain_lo": go[1], "f1_open_gain_hi": go[2],
+        "beats_baseline_open": bool(go[1] > 0),
+        "self_start_gap": pc["f1_pm1"][0] - pc["f1_closed"][0],
         "clone_pnl": pc["pnl"][0], "clone_pnl_lo": pc["pnl"][1], "clone_pnl_hi": pc["pnl"][2],
         "real_pnl": rp[0], "real_pnl_lo": rp[1], "real_pnl_hi": rp[2],
         "pnl_diff": d[0], "pnl_diff_lo": d[1], "pnl_diff_hi": d[2],
@@ -183,7 +191,7 @@ PREDICTORS = ["entry_secs_left", "entry_spread_s", "avg_buy_price", "actions_per
 
 
 def predictors_of_fidelity(df: pd.DataFrame) -> pd.DataFrame:
-    """Spearman correlation of each characteristic with clone F1 across wallets, Holm-corrected."""
+    """Spearman correlation of each characteristic with clone F1 (closed-loop) across wallets, Holm-corrected."""
     ok = df[df["status"] == "ok"]
     rows = []
     for c in PREDICTORS:
@@ -204,10 +212,13 @@ def predictors_of_fidelity(df: pd.DataFrame) -> pd.DataFrame:
     return r
 
 
+CASE_COLS = ["id", "style", "f1", "f1_gain", "f1_open", "windows_ratio", "real_pnl", "clone_pnl"]
+
+
 def distribution(df: pd.DataFrame) -> dict:
     ok = df[df["status"] == "ok"].copy()
     # failed rows leave NaN in the flag columns, which turns them into object dtype: cast back to bool
-    for c in ("beats_baseline", "pnl_diff_significant", "real_edge_significant", "too_passive_or_undersized"):
+    for c in ("beats_baseline", "beats_baseline_open", "pnl_diff_significant", "real_edge_significant", "too_passive_or_undersized"):
         if c in ok:
             ok[c] = ok[c].astype(bool)
     f1 = ok["f1"]
@@ -219,14 +230,19 @@ def distribution(df: pd.DataFrame) -> dict:
         "f1_q1": float(f1.quantile(0.25)) if len(f1) else np.nan,
         "f1_q3": float(f1.quantile(0.75)) if len(f1) else np.nan,
         "f1_gain_median": float(ok["f1_gain"].median()) if len(ok) else np.nan,
+        "f1_open_median": float(ok["f1_open"].median()) if len(ok) else np.nan,
+        "f1_open_q1": float(ok["f1_open"].quantile(0.25)) if len(ok) else np.nan,
+        "f1_open_q3": float(ok["f1_open"].quantile(0.75)) if len(ok) else np.nan,
+        "beats_baseline_open_n": int(ok["beats_baseline_open"].sum()) if len(ok) else 0,
+        "self_start_gap_median": float(ok["self_start_gap"].median()) if len(ok) else np.nan,
         "beats_baseline_n": int(ok["beats_baseline"].sum()) if len(ok) else 0,
         "beats_baseline_share_of_all": float(ok["beats_baseline"].sum() / max(len(df), 1)),
         "beats_baseline_share_of_analysed": float(ok["beats_baseline"].mean()) if len(ok) else np.nan,
         "pnl_compatible_n": int((~ok["pnl_diff_significant"]).sum()) if len(ok) else 0,
         "real_edge_significant_n": int(ok["real_edge_significant"].sum()) if len(ok) else 0,
         "passive_n": int(ok["too_passive_or_undersized"].sum()) if len(ok) else 0,
-        "best": best[["id", "style", "f1", "f1_gain", "real_pnl", "clone_pnl"]].to_dict("records"),
-        "worst": worst[["id", "style", "f1", "f1_gain", "real_pnl", "clone_pnl"]].to_dict("records"),
+        "best": best[CASE_COLS].to_dict("records"),
+        "worst": worst[CASE_COLS].to_dict("records"),
     }
 
 
@@ -300,11 +316,12 @@ def figures(df: pd.DataFrame, preds: pd.DataFrame) -> list:
     fig, ax = plt.subplots(figsize=(9, max(3, 0.28 * len(ok) + 1)))
     y = np.arange(len(ok))
     ax.hlines(y, ok["f1_lo"], ok["f1_hi"], color=np.where(ok["beats_baseline"], UP, GREY), lw=2)
-    ax.plot(ok["f1"], y, "o", color=ACC, ms=5, label="clone F1 (95% CI)")
-    ax.plot(ok["f1_baseline"], y, "|", color=DOWN, ms=10, mew=2, label="naive baseline F1")
+    ax.plot(ok["f1_open"], y, "o", mfc="none", mec=GREY, ms=6, label="timing given the bot's real history")
+    ax.plot(ok["f1"], y, "o", color=ACC, ms=5, label="clone on its own (95% CI)")
+    ax.plot(ok["f1_baseline"], y, "|", color=DOWN, ms=10, mew=2, label="naive baseline")
     ax.set_yticks(y, ok["id"])
     ax.legend(frameon=False, loc="lower right")
-    _style(ax, "Fidelity per wallet (green = significantly beats the baseline)", "action F1, ±1 slot")
+    _style(ax, "Fidelity per wallet (green = significantly beats the baseline)", "action F1, ±1 slot, clone trading on its own")
     figs.append(fig)
 
     fig, ax = plt.subplots(figsize=(6, 5))
@@ -341,6 +358,8 @@ def render(df, dist, preds, info, period, min_actions) -> str:
             r["id"], html.escape(r["style"]), f"{r['taker_frac']:.0%}", r["actions"],
             f"{r['entry_secs_left']:.0f}s", _fmt(r["avg_buy_price"]), _fmt(r["actions_per_window"], "{:.1f}"),
             (f"<b>{r['f1']:.2f}</b> <span class=ci>[{r['f1_lo']:.2f}, {r['f1_hi']:.2f}]</span>" if ok else "n/a"),
+            (f"{r['f1_open']:.2f}" if ok else "n/a"),
+            (f"{r['windows_ratio']:.0%}" if ok else "n/a"),
             (f"{r['f1_gain']:+.2f} <span class=ci>[{r['f1_gain_lo']:+.2f}, {r['f1_gain_hi']:+.2f}]</span> "
              + ("<b>✓</b>" if r["beats_baseline"] else "–") if ok else "n/a"),
             (f"{r['clone_pnl']:+.2f} vs {r['real_pnl']:+.2f}"
@@ -352,8 +371,9 @@ def render(df, dist, preds, info, period, min_actions) -> str:
                  for p in preds.itertuples()) if len(preds) else ""
 
     def cases(lst):
-        return "".join(f"<li><b>{c['id']}</b> ({html.escape(c['style'])}): F1 {c['f1']:.2f}, gain vs baseline "
-                       f"{c['f1_gain']:+.2f}, real PnL {c['real_pnl']:+.2f}$, clone {c['clone_pnl']:+.2f}$</li>"
+        return "".join(f"<li><b>{c['id']}</b> ({html.escape(c['style'])}): F1 {c['f1']:.2f} (open-loop "
+                       f"{c['f1_open']:.2f}), gain vs baseline {c['f1_gain']:+.2f}, trades in {c['windows_ratio']:.0%} "
+                       f"of the wallet's windows, real PnL {c['real_pnl']:+.2f}$, clone {c['clone_pnl']:+.2f}$</li>"
                        for c in lst)
 
     d = dist
@@ -369,7 +389,11 @@ windows; the {info['screened']} most active were screened, {info['eligible']} me
 actions, top {info['selected']} by consistency (t-stat of per-window PnL). Wallets are anonymised.</p>
 <div class="box"><h3>Distribution across wallets</h3><ul>
 <li>Analysed: <b>{d['analysed']}</b> of {d['wallets']} ({d['failed']} failed, kept in the table below).</li>
-<li>Clone fidelity F1: median <b>{_fmt(d['f1_median'])}</b>, IQR {_fmt(d['f1_q1'])}–{_fmt(d['f1_q3'])}.</li>
+<li>Clone fidelity F1 (clone trading on its own): median <b>{_fmt(d['f1_median'])}</b>,
+IQR {_fmt(d['f1_q1'])}–{_fmt(d['f1_q3'])}.</li>
+<li>Timing given the bot's real history (open-loop F1): median {_fmt(d['f1_open_median'])},
+IQR {_fmt(d['f1_open_q1'])}–{_fmt(d['f1_open_q3'])}; beats the baseline in {d['beats_baseline_open_n']} of {d['wallets']}.
+Median gap open − closed: {_fmt(d['self_start_gap_median'], '{:+.2f}')}.</li>
 <li>Clone significantly beats the naive baseline in <b>{d['beats_baseline_n']} of {d['wallets']}</b> wallets
 ({d['beats_baseline_share_of_all']:.0%} of all; median F1 gain {_fmt(d['f1_gain_median'], '{:+.2f}')}).</li>
 <li>Clone PnL statistically compatible with the wallet's in {d['pnl_compatible_n']} of {d['analysed']};
@@ -383,8 +407,10 @@ the clone is too passive or undersized in {d['passive_n']}.</li>
 <table><tr><th>characteristic</th><th>n</th><th>ρ</th><th>p</th><th>p (Holm)</th><th>significant</th></tr>{pr}</table>
 <h2>All wallets</h2>
 <table><tr><th>id</th><th>style</th><th>taker</th><th>actions</th><th>entry (s left)</th><th>avg buy</th>
-<th>actions / window</th><th>clone F1 [95% CI]</th><th>F1 gain vs baseline</th><th>clone vs real PnL</th><th>status</th></tr>{rows}</table>
-<p class="sub">✓ = gain significant (CI above 0). ≈ / ≠ = clone PnL compatible / significantly different from the
+<th>actions / window</th><th>clone F1 [95% CI]</th><th>open-loop F1</th><th>windows vs wallet</th><th>F1 gain vs baseline</th><th>clone vs real PnL</th><th>status</th></tr>{rows}</table>
+<p class="sub">Clone F1 = the clone's own simulated actions (its own position and history) vs the wallet's,
+±1 slot. Open-loop F1 = the same policy's decisions when fed the wallet's real position and action count at every slot
+(timing given the bot's real history). ✓ = gain significant (CI above 0). ≈ / ≠ = clone PnL compatible / significantly different from the
 wallet's. <i>passive</i> = clone trades in &lt; 50% of the wallet's windows or with &lt; 25% of its volume.</p>
 </body></html>"""
 
@@ -397,8 +423,9 @@ INK, INK2, GRID, AXIS = "#191919", "#666666", "#e7e7e7", "#c2c2c2"
 
 def fidelity_chart(summary: pd.DataFrame, path: Path, title: str = "Cloning 30 Polymarket bots: fidelity vs a naive rule",
                    footer: str = "") -> Path:
-    """Phone-readable dot plot (4:5, 1200×1500 px): one row per wallet sorted by clone F1, 95% CI bar,
-    naive-baseline marker, dots coloured by regularity of entry time, dashed median line."""
+    """Phone-readable dot plot (4:5, 1200×1500 px): one row per wallet sorted by clone F1 (closed-loop),
+    95% CI bar, naive-baseline marker, hollow open-loop marker ("timing given the bot's real history"),
+    dots coloured by regularity of entry time, dashed median line."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -414,8 +441,8 @@ def fidelity_chart(summary: pd.DataFrame, path: Path, title: str = "Cloning 30 P
 
     plt.rcParams.update({"font.family": "sans-serif", "font.sans-serif": ["Helvetica Neue", "Helvetica", "Arial", "DejaVu Sans"]})
     fig = plt.figure(figsize=(8, 10), dpi=150, facecolor="white")
-    ax = fig.add_axes([0.13, 0.11, 0.70, 0.725])
-    cax = fig.add_axes([0.875, 0.36, 0.025, 0.30])
+    ax = fig.add_axes([0.13, 0.11, 0.70, 0.64])
+    cax = fig.add_axes([0.875, 0.32, 0.025, 0.28])
 
     # failed wallets sit at the bottom with a label, so every wallet is visible
     rows = list(failed["id"]) + list(ok["id"])
@@ -429,6 +456,8 @@ def fidelity_chart(summary: pd.DataFrame, path: Path, title: str = "Cloning 30 P
     yy = [y[r] for r in ok["id"]]
     ax.hlines(yy, ok["f1_lo"], ok["f1_hi"], color=AXIS, lw=3, zorder=1, capstyle="round")
     ax.scatter(ok["f1_baseline"], yy, marker="|", s=160, linewidths=2.2, color=INK2, zorder=2)
+    if "f1_open" in ok:
+        ax.scatter(ok["f1_open"], yy, marker="o", s=70, facecolors="none", edgecolors=INK2, linewidths=1.4, zorder=2)
     ax.scatter(ok["f1"], yy, c=spread.clip(upper=norm.vmax), cmap=cmap, norm=norm, s=110,
                edgecolors="white", linewidths=1.6, zorder=3)
     for r in failed.itertuples():
@@ -442,17 +471,21 @@ def fidelity_chart(summary: pd.DataFrame, path: Path, title: str = "Cloning 30 P
     ax.set_ylim(-0.8, len(rows) + 0.9)
     ax.set_yticks(range(len(rows)), rows, fontsize=11, color=INK2)
     ax.set_xticks([0, 0.25, 0.5, 0.75, 1.0], ["0", "0.25", "0.50", "0.75", "1"], fontsize=12, color=INK2)
-    ax.set_xlabel("Fidelity: F1 of the bot's timed actions on unseen windows", fontsize=13, color=INK2, labelpad=8)
+    ax.set_xlabel("Fidelity: F1 of the clone's own trades vs the bot's, unseen windows", fontsize=13, color=INK2, labelpad=8)
     for s in ("top", "right", "left"):
         ax.spines[s].set_visible(False)
     ax.spines["bottom"].set_color(AXIS)
     ax.tick_params(length=0)
 
     handles = [Line2D([], [], marker="o", ls="none", ms=10, mfc=BLUE_RAMP[3], mec="white", mew=1.4,
-                      label="Clone (bar = 95% CI)"),
+                      label="Clone trading on its own (bar = 95% CI)"),
                Line2D([], [], marker="|", ls="none", ms=13, mew=2.2, color=INK2, label="Naive rule")]
-    ax.legend(handles=handles, loc="lower right", frameon=False, fontsize=12, handletextpad=0.4,
-              bbox_to_anchor=(1.0, 0.0))
+    if "f1_open" in ok:
+        handles.append(Line2D([], [], marker="o", ls="none", ms=8.5, mfc="none", mec=INK2, mew=1.4,
+                              label="Timing given the bot's real history"))
+    # legend sits between the subtitle and the plot, so it never covers a wallet's markers
+    fig.legend(handles=handles, loc="upper left", frameon=False, fontsize=12, handletextpad=0.4,
+               bbox_to_anchor=(0.035, 0.85), labelspacing=0.35)
 
     cb = fig.colorbar(plt.cm.ScalarMappable(norm=norm, cmap=cmap), cax=cax)
     cb.outline.set_visible(False)
