@@ -6,6 +6,11 @@ y = cumulative PnL in units of the wallet's own daily swings (PnL standard devia
 study wallets in light grey, percentile bands, and the five three-week survivors on top.
 Fills are downloaded once per wallet (Data API) and the daily totals kept in a private, resumable
 checkpoint under data/study (it holds addresses, so it never leaves the machine).
+
+Font: Inter (rsms/inter, SIL Open Font License), not shipped with the repo. Put the static TTFs
+Inter-Light.ttf, Inter-Regular.ttf and Inter-SemiBold.ttf from the official release zip
+(https://github.com/rsms/inter/releases, folder extras/ttf) in data/fonts/, or install Inter system-wide.
+Without it the chart falls back to Helvetica / Arial.
 """
 from __future__ import annotations
 
@@ -112,6 +117,18 @@ LINE = "#a9a9a9"
 BAND_OUT, BAND_IN = "#dfe3e9", "#c5ccd6"
 WINNERS = ["#0D9488", "#1b64be", "#D97706", "#6366F1", "#BE185D"]
 
+FONT_DIR = ROOT / "data" / "fonts"
+
+
+def _use_inter() -> str:
+    """Register Inter from data/fonts (if present) and return the family to use."""
+    from matplotlib import font_manager as fm
+
+    for f in sorted(FONT_DIR.glob("Inter-*.ttf")):
+        fm.fontManager.addfont(str(f))
+    return "Inter" if any(f.name == "Inter" for f in fm.fontManager.ttflist) else "Helvetica Neue"
+
+
 FOOTER = ("Data: Polymarket public Data API · Bitcoin 5-minute markets, 19 Nov – 10 Dec 2026 · "
           "anonymised\ngithub.com/matteobertoli194/pmclone")
 
@@ -123,10 +140,13 @@ def chart(sample: pd.DataFrame, winners: dict, path: Path, start: int, footer: s
     import matplotlib.pyplot as plt
     import matplotlib.ticker as mt
 
-    plt.rcParams.update({"font.family": "sans-serif",
-                         "font.sans-serif": ["Helvetica Neue", "Helvetica", "Arial", "DejaVu Sans"]})
+    family = _use_inter()
+    plt.rcParams.update({"font.family": "sans-serif", "font.weight": "regular",
+                         "font.sans-serif": [family, "Helvetica Neue", "Helvetica", "Arial", "DejaVu Sans"]})
+    LIGHT, TITLE = "light", "semibold"            # axis labels + footer: Light; a title, if any: SemiBold
     fig = plt.figure(figsize=(8, 10), dpi=150, facecolor="white")
-    ax = fig.add_axes([0.115, 0.12, 0.835, 0.765])
+    top = 0.86 if title else 0.955                # no title by default: the plot takes the space
+    ax = fig.add_axes([0.115, 0.12, 0.835, top - 0.12])
     x = np.arange(N_DAYS + 1)
 
     q = sample.quantile([0.05, 0.25, 0.75, 0.95]).to_numpy(float)
@@ -137,7 +157,7 @@ def chart(sample: pd.DataFrame, winners: dict, path: Path, start: int, footer: s
     ax.axhline(0, color=AXIS, lw=1, zorder=3)
     ax.axvline(14, color=AXIS, lw=0.9, ls=(0, (3, 3)), zorder=3)   # 3 Dec: start of the unseen week 3
     ax.text(14.25, 0.985, "unseen week →", transform=ax.get_xaxis_transform(), ha="left", va="top",
-            fontsize=10, color=INK2, fontfamily=["Helvetica Neue", "DejaVu Sans"])
+            fontsize=10, color=INK2)
     for colr, (sid, c) in zip(WINNERS, sorted(winners.items())):
         ax.plot(x, c.to_numpy(float), color="white", lw=4.6, zorder=4, solid_capstyle="round")
         ax.plot(x, c.to_numpy(float), color=colr, lw=2.6, zorder=5, solid_capstyle="round")
@@ -156,12 +176,12 @@ def chart(sample: pd.DataFrame, winners: dict, path: Path, start: int, footer: s
         ax.spines[s].set_visible(False)
     ax.spines["bottom"].set_color(AXIS)
     ax.tick_params(colors=INK2, labelsize=12, length=0, pad=8)
-    ax.set_xlabel("Day", fontsize=12.5, color=INK2, labelpad=10)
-    ax.set_ylabel("Cumulative profit (risk-adjusted)", fontsize=12.5, color=INK2, labelpad=10)
+    ax.set_xlabel("Day", fontsize=12.5, color=INK2, labelpad=10, fontweight=LIGHT)
+    ax.set_ylabel("Cumulative profit (risk-adjusted)", fontsize=12.5, color=INK2, labelpad=10, fontweight=LIGHT)
 
-    fig.text(0.06, 0.945, title or "3,530 bots. 5 winners.", fontsize=27,
-             color=INK, va="top", fontweight="bold")
-    fig.text(0.06, 0.022, footer, fontsize=9.5, color=INK2, va="bottom", linespacing=1.4)
+    if title:
+        fig.text(0.06, 0.945, title, fontsize=27, color=INK, va="top", fontweight=TITLE)
+    fig.text(0.06, 0.022, footer, fontsize=9.5, color=INK2, va="bottom", linespacing=1.4, fontweight=LIGHT)
     fig.savefig(path, dpi=150, facecolor="white")
     plt.close(fig)
     return path

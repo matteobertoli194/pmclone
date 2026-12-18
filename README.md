@@ -331,10 +331,16 @@ pmclone study --end <unix time>      # who is consistently profitable, and what 
 pmclone baserate --start <t> --end <t> # how often a side trading at >= 0.99 in the last 30 s loses
 pmclone crosscheck reports/study_<stamp> --end <unix time>  # vs Polymarket's /v2/user-pnl
 pmclone bundle reports/study_<stamp> reports/baserate_<stamp>  # rebuild the app's anonymised bundle
+pmclone fan reports/study_<stamp>    # docs/hero_fan.png: 500 sampled wallets vs the 5 survivors, risk-adjusted
 ```
 
 `analyze` accepts a username, a `polymarket.com/@name` URL or a `0x…` address. The first run on a new period
 downloads data (about 1–2 min per day); later runs use the local cache in `data/`.
+
+`docs/hero_fan.png` uses the [Inter](https://github.com/rsms/inter) font (SIL Open Font License), which is not
+included in the repo. Download the official release zip from <https://github.com/rsms/inter/releases> and copy
+`extras/ttf/Inter-Light.ttf`, `Inter-Regular.ttf` and `Inter-SemiBold.ttf` into `data/fonts/` (gitignored), or
+install Inter system-wide. Without it the chart falls back to Helvetica or Arial.
 
 ## How it works
 
@@ -379,11 +385,12 @@ pmclone/
   baserate.py    loss rate of near-certain sides in the last seconds
   official.py    cross-check against Polymarket's /v2/user-pnl; week-1 universe size and volume share
   analyzer.py    fast trader analysis for the web app: type heuristics, verdict, percentiles
+  fan.py         LinkedIn fan chart: daily risk-adjusted cumulative profit, sample vs survivors
   insights.py    builds and loads the anonymised study bundle (assets/)
   pipeline.py    end-to-end analysis used by CLI and app
   report.py      charts and HTML report
   app.py         Polymarket Bot Analyzer (Streamlit; entry point streamlit_app.py)
-  cli.py         `pmclone analyze | scan | batch | profitable | study | baserate | crosscheck | bundle | ui`
+  cli.py         `pmclone analyze | scan | batch | profitable | study | baserate | crosscheck | bundle | fan | ui`
 tests/           offline unit tests (pytest)
 ```
 
