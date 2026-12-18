@@ -31,7 +31,9 @@ VERDICT_STYLE = {"profit": ("#ECFDF5", "#047857", "✓"), "luck": ("#F3F4F6", "#
 # that a widget already owns (StreamlitWidgetAlreadyInstantiatedError).
 K_FORM_ANALYSE, K_FORM_CLONE = "form_analyse", "form_clone"
 K_RESULT_ANALYSIS, K_RESULT_CLONE = "result_analysis", "result_clone"
-MAX_CONCURRENT = 2
+MAX_CONCURRENT = 2               # trader analyses at the same time
+MAX_CLONES = 1                   # clones at the same time (Advanced tab); the others wait in a queue
+CLONE_QUEUE_TIMEOUT = 20 * 60    # seconds a queued clone waits before giving up
 CACHE_MB = 300
 RPS = 5
 
@@ -70,6 +72,13 @@ def _setup() -> threading.BoundedSemaphore:
     http.use_app_cache()          # its own folder: pruning never touches the research cache in data/cache
     http.prune_cache(CACHE_MB)
     return threading.BoundedSemaphore(MAX_CONCURRENT)
+
+
+@st.cache_resource
+def _clone_slot() -> threading.BoundedSemaphore:
+    """Clones are the heavy job (every tape + BTC 1 s prices, ~200 MB, minutes): one at a time per process,
+    separate from the trader analyses so a clone never blocks the main tab."""
+    return threading.BoundedSemaphore(MAX_CLONES)
 
 
 CACHE_TTL, CACHE_ENTRIES = 900, 16
@@ -417,7 +426,8 @@ def tab_advanced() -> None:
     st.info("These train a model that imitates a trader and replay it on unseen windows. They download every market's "
             "trade tape and Bitcoin's 1-second prices, so they take **several minutes**. In our study, clones copied "
             "*when* bots trade, but priced at what real takers paid, no clone of a profitable bot made money.")
-    sem = _setup()
+    _setup()
+    slot = _clone_slot()
     with st.form(K_FORM_CLONE, border=False):
         c1, c2, c3 = st.columns([4, 1.4, 1.4], vertical_alignment="bottom")
         wallet = c1.text_input("Trader to clone", key="clone_wallet",
@@ -428,9 +438,14 @@ def tab_advanced() -> None:
     if go and wallet.strip():
         from pmclone.pipeline import analyze
 
-        if not sem.acquire(timeout=60):
-            st.warning("The app is busy right now. Please try again in a minute.")
-            return
+        if not slot.acquire(blocking=False):
+            queued = st.info("⏳ **Queued.** Another clone is training right now; only one runs at a time. "
+                             "Yours starts automatically when it finishes. Keep this page open.")
+            got = slot.acquire(timeout=CLONE_QUEUE_TIMEOUT)
+            queued.empty()
+            if not got:
+                st.warning("Still queued after 20 minutes: the app is very busy. Please try again later.")
+                return
         try:
             with st.status("Fetching data and training the clone…", expanded=True) as s:
                 res = analyze(wallet.strip(), days=days, mode=mode, workers=4, log=s.write)
@@ -444,7 +459,7 @@ def tab_advanced() -> None:
             st.error(f"Unexpected error ({type(e).__name__}). Please report it on GitHub.")
             print(f"clone failed: {type(e).__name__}: {e}", file=sys.stderr)
         finally:
-            sem.release()
+            slot.release()
     res = st.session_state.get(K_RESULT_CLONE)
     if res is None:
         return

@@ -171,3 +171,38 @@ def test_advanced_tab_live_laicai01():
     at.button(key="clone_go").click().run()
     _ok(at)
     assert any("clone" in m.value for m in at.markdown if m.value.startswith("####"))
+
+
+def test_advanced_tab_runs_one_clone_at_a_time(monkeypatch, clone_result):
+    """While another clone holds the only slot, a new request is queued and never starts training."""
+    import threading
+    import pmclone.app as app
+
+    calls = []
+    monkeypatch.setattr(pipeline, "analyze", lambda wallet, log=print, **kw: calls.append(wallet) or clone_result)
+    monkeypatch.setattr(app, "CLONE_QUEUE_TIMEOUT", 1.0)
+    assert app.MAX_CLONES == 1
+    slot = app._clone_slot()
+    assert slot.acquire(blocking=False)             # someone else is cloning
+    try:
+        at = _app().run()
+        at.text_input(key="clone_wallet").input("laicai01")
+        at.button(key="clone_go").click().run()
+        assert not at.exception
+        assert calls == []                          # never started while the slot was taken
+        assert any("Still queued" in w.value for w in at.warning)
+    finally:
+        slot.release()
+
+    # once the slot is free, a queued request goes through as soon as it is released
+    assert slot.acquire(blocking=False)
+    threading.Timer(0.5, slot.release).start()
+    monkeypatch.setattr(app, "CLONE_QUEUE_TIMEOUT", 30.0)
+    at = _app().run()
+    at.text_input(key="clone_wallet").input("laicai01")
+    at.button(key="clone_go").click().run()
+    _ok(at)
+    assert calls == ["laicai01"]
+    assert any("synthetic-bot" in m.value for m in at.markdown)
+    assert slot.acquire(blocking=False)             # released after the clone finished
+    slot.release()
