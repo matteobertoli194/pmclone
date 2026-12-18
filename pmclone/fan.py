@@ -159,7 +159,7 @@ def chart(sample: pd.DataFrame, winners: dict, path: Path, start: int, footer: s
     ax.set_xlabel("Day", fontsize=12.5, color=INK2, labelpad=10)
     ax.set_ylabel("Cumulative profit (risk-adjusted)", fontsize=12.5, color=INK2, labelpad=10)
 
-    fig.text(0.06, 0.945, title or f"{len(winners)} bots out of 3,530 kept winning", fontsize=27,
+    fig.text(0.06, 0.945, title or "3,530 bots. 5 winners.", fontsize=27,
              color=INK, va="top", fontweight="bold")
     fig.text(0.06, 0.022, footer, fontsize=9.5, color=INK2, va="bottom", linespacing=1.4)
     fig.savefig(path, dpi=150, facecolor="white")
