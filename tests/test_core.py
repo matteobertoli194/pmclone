@@ -153,7 +153,8 @@ def _variant_ds(n_windows=100):
     for w in range(n_windows):
         for k in range(4):
             rows.append({"window_ts": T0 + 300 * w, "t": T0 + 300 * w + 5 * k,
-                         "label": "BUY_Up" if k == 1 else clone.NONE, "label_usdc": 5.0 if k == 1 else 0.0})
+                         "label": "BUY_Up" if k == 1 else clone.NONE, "label_usdc": 5.0 if k == 1 else 0.0,
+                         "spent": 5.0 if k > 1 else 0.0})
     return pd.DataFrame(rows)
 
 
@@ -172,12 +173,55 @@ def test_variant_is_chosen_on_the_last_training_windows_only(monkeypatch):
 
     monkeypatch.setattr(clone, "_calibrated", fake_calibrated)
     monkeypatch.setattr(clone, "simulate", fake_simulate)
-    monkeypatch.setattr(clone, "fit_size_model", lambda acts, m: clone.SizeModel(None, 1.0, 0, 1, {}))
+    monkeypatch.setattr(clone, "fit_size_model", lambda acts, m, cols=None: clone.SizeModel(None, 1.0, 0, 1, {}))
     monkeypatch.setattr(clone, "closed_loop_f1", lambda d, log: scores[log["name"].iat[0]])
     best, val = clone.choose_variant(ds)
     wins = sorted(ds["window_ts"].unique())
     assert seen["fit"] == set(wins[:80]) and seen["val"] == set(wins[80:])   # chronological, disjoint
     assert val == scores and best == "no_count"                              # tie -> earlier variant
+
+
+def test_window_buy_cap_is_a_quantile_of_window_totals():
+    rows = []
+    for w, buys in enumerate([[10.0], [5.0, 5.0, 10.0], [], [40.0]]):   # totals 10, 20, (none), 40
+        spent = 0.0
+        for k in range(4):
+            b = buys[k] if k < len(buys) else 0.0
+            rows.append({"window_ts": T0 + 300 * w, "t": k, "label": "BUY_Up" if b else clone.NONE,
+                         "label_usdc": b, "spent": spent})
+            spent += b
+    ds = pd.DataFrame(rows)
+    assert clone.window_buy_cap(ds, q=1.0) == 40.0
+    assert clone.window_buy_cap(ds, q=0.5) == 20.0          # window without buys is excluded
+
+
+class _BuyEverySlot:
+    name, buy_cap = "p", 25.0
+
+    def decide(self, X):
+        return np.full(len(X), "BUY_Up", dtype=object)
+
+    def sizes(self, X, actions):
+        return np.full(len(actions), 10.0)
+
+
+def test_simulation_caps_total_buys_per_window():
+    ds = pd.DataFrame({"window_ts": T0, "t": [T0 + 5 * k for k in range(5)], "up_px": 0.5, "winner": "Up"})
+    sim, log = clone.simulate(_BuyEverySlot(), ds, slippage=0.0)
+    assert log["usdc"].tolist() == pytest.approx([10.0, 10.0, 5.0])   # 25$ cap, then no more buys
+    assert sim["clone_volume"].iat[0] == pytest.approx(25.0)
+
+
+def test_size_model_uses_the_policys_feature_set():
+    rng = np.random.default_rng(0)
+    n = 200
+    a = pd.DataFrame({c: rng.normal(size=n) for c in clone.X_COLS})
+    a["label"], a["label_usdc"], a["window_ts"] = "BUY_Up", np.exp(rng.normal(size=n)), np.arange(n) % 20
+    sm = clone.fit_size_model(a, cols=clone.VARIANTS["market_only"])
+    assert sm.cols == clone.VARIANTS["market_only"]
+    assert sm.model.n_features_in_ == len(clone.VARIANTS["market_only"]) + len(clone.ACTIONS)
+    X = a.drop(columns=["pos_up", "pos_down", "n_actions"])            # state features not needed
+    assert len(sm.predict(X, a["label"])) == n
 
 
 def test_variant_selection_skipped_with_too_few_windows():

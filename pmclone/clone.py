@@ -75,8 +75,8 @@ def build_dataset(trades: pd.DataFrame, markets: dict[int, Market], tapes: dict,
     return pd.concat(rows, ignore_index=True)
 
 
-def _size_X(X: pd.DataFrame, actions) -> pd.DataFrame:
-    Z = X[X_COLS].copy()
+def _size_X(X: pd.DataFrame, actions, cols=None) -> pd.DataFrame:
+    Z = X[list(cols or X_COLS)].copy()
     a = np.asarray(actions, dtype=object)
     for act in ACTIONS:
         Z[f"is_{act}"] = (a == act).astype(float)
@@ -98,23 +98,26 @@ class SizeModel:
     lo: float
     hi: float
     median: dict
+    cols: list = field(default_factory=lambda: list(X_COLS))   # same feature set as the decision policy
 
     def predict(self, X: pd.DataFrame, actions) -> np.ndarray:
         actions = np.asarray(actions, dtype=object)
         med = np.array([self.median.get(a, 0.0) for a in actions], dtype=float)
         if self.model is None or not len(actions):
             return med
-        p = np.exp(self.model.predict(_size_X(X, actions))) * self.smear
+        p = np.exp(self.model.predict(_size_X(X, actions, self.cols))) * self.smear
         return np.clip(p, self.lo, self.hi)
 
 
-def fit_size_model(acts: pd.DataFrame, min_actions: int = 30) -> SizeModel:
-    """`acts`: dataset rows where the wallet acted (label != NONE, label_usdc > 0)."""
+def fit_size_model(acts: pd.DataFrame, min_actions: int = 30, cols: list | None = None) -> SizeModel:
+    """`acts`: dataset rows where the wallet acted (label != NONE, label_usdc > 0).
+    `cols`: state features, normally the decision policy's own feature set."""
+    cols = list(cols or X_COLS)
     acts = acts[acts["label_usdc"] > 0]
     median = acts.groupby("label")["label_usdc"].median().to_dict()
     if len(acts) < min_actions:
-        return SizeModel(None, 1.0, 0.0, np.inf, median)
-    Z, y = _size_X(acts, acts["label"]), np.log(acts["label_usdc"].to_numpy())
+        return SizeModel(None, 1.0, 0.0, np.inf, median, cols)
+    Z, y = _size_X(acts, acts["label"], cols), np.log(acts["label_usdc"].to_numpy())
     reg = HistGradientBoostingRegressor(max_iter=200, learning_rate=0.05, max_leaf_nodes=15,
                                         l2_regularization=1.0, min_samples_leaf=10, random_state=0)
     if acts["window_ts"].nunique() >= 5:
@@ -124,7 +127,21 @@ def fit_size_model(acts: pd.DataFrame, min_actions: int = 30) -> SizeModel:
         smear = 1.0
     reg.fit(Z, y)
     usdc = acts["label_usdc"].to_numpy()
-    return SizeModel(reg, smear, float(usdc.min()), float(usdc.max()), median)
+    return SizeModel(reg, smear, float(usdc.min()), float(usdc.max()), median, cols)
+
+
+BUY_CAP_Q = 0.95
+
+
+def window_buy_cap(ds: pd.DataFrame, q: float = BUY_CAP_Q) -> float | None:
+    """q-quantile of the wallet's total buys (USDC) per window, over training windows where it bought.
+
+    `spent` counts buys strictly before each slot, so spent + the slot's own buy, maxed over the
+    window, is the window total."""
+    buy_here = np.where(ds["label"].astype(str).str.startswith("BUY"), ds["label_usdc"], 0.0)
+    tot = pd.Series(ds["spent"].to_numpy() + buy_here).groupby(ds["window_ts"].to_numpy()).max()
+    tot = tot[tot > 0]
+    return float(tot.quantile(q)) if len(tot) else None
 
 
 @dataclass
@@ -137,6 +154,7 @@ class ModelPolicy:
     classes: list
     sizer: SizeModel | None = None   # None -> fixed median size per action
     cols: list = field(default_factory=lambda: list(X_COLS))
+    buy_cap: float | None = None     # max total buys (USDC) per window; None -> uncapped
 
     def sizes(self, X: pd.DataFrame, actions) -> np.ndarray:
         if self.sizer is not None:
@@ -268,11 +286,12 @@ def choose_variant(ds: pd.DataFrame, min_actions: int = 30, val_frac: float = VA
     if acts.empty or (val.label != NONE).sum() == 0:
         return "current", {}
     size = acts.groupby("label")["label_usdc"].median().to_dict()
-    sizer = fit_size_model(acts, min_actions)
+    cap = window_buy_cap(fit)
     scores = {}
     for name, cols in variants.items():
+        sizer = fit_size_model(acts, min_actions, cols)
         pol = _calibrated(name, _hgb(), fit, size, cols)
-        pol = replace(pol, sizer=sizer if sizer.model is not None else None)
+        pol = replace(pol, sizer=sizer if sizer.model is not None else None, buy_cap=cap)
         _, log = simulate(pol, val)
         scores[name] = closed_loop_f1(val, log)
     best = max(scores, key=lambda k: scores[k])   # max keeps the first on ties
@@ -292,9 +311,13 @@ def train(ds: pd.DataFrame, step: int = 5, min_actions: int = 30, select: bool =
     leaf = max(20, len(ds) // 300)
 
     clone_median = _calibrated("clone_median", _hgb(), ds, size, cols)
-    sizer = fit_size_model(acts, min_actions)
-    # same decisions, conditional size (falls back to the median below min_actions)
-    clone = replace(clone_median, name="clone", sizer=sizer if sizer.model is not None else None)
+    sizer = fit_size_model(acts, min_actions, cols)
+    cap = window_buy_cap(ds)
+    if cap is not None:
+        notes.append(f"Clone buys capped at {cap:,.2f}$ per window (95th percentile of the wallet's "
+                     "training windows).")
+    # same decisions, conditional size (falls back to the median below min_actions), capped buys per window
+    clone = replace(clone_median, name="clone", sizer=sizer if sizer.model is not None else None, buy_cap=cap)
     rules = _calibrated("rules", DecisionTreeClassifier(max_depth=4, min_samples_leaf=leaf, random_state=0), ds, size, cols)
 
     # baseline: typical first-entry time of the wallet, snapped to the decision grid
@@ -331,7 +354,8 @@ def simulate(policy, ds: pd.DataFrame, fill: str = "taker", slippage: float = 0.
     windows = ds["window_ts"].unique()
     wi = {w: i for i, w in enumerate(windows)}
     n = len(windows)
-    pos_up, pos_down, cash, fees, n_act, vol = (np.zeros(n) for _ in range(6))
+    pos_up, pos_down, cash, fees, n_act, vol, bought = (np.zeros(n) for _ in range(7))
+    cap = getattr(policy, "buy_cap", None)
     log = []
     slip = slippage if fill == "taker" else 0.0
     for k, step_rows in ds.groupby("k", sort=True):
@@ -353,6 +377,10 @@ def simulate(policy, ds: pd.DataFrame, fill: str = "taker", slippage: float = 0.
             mkt = up if outcome == "Up" else 1 - up
             px = float(np.clip(mkt + (slip if side == "BUY" else -slip), 0.01, 0.99))
             usdc = size_vec[row_i]
+            if side == "BUY" and cap is not None:
+                usdc = min(usdc, cap - bought[i])
+                if usdc <= 1e-9:
+                    continue
             shares = usdc / px
             held = pos_up if outcome == "Up" else pos_down
             if side == "SELL":
@@ -364,6 +392,8 @@ def simulate(policy, ds: pd.DataFrame, fill: str = "taker", slippage: float = 0.
             cash[i] += sign * shares * px - fee
             fees[i] += fee
             held[i] -= sign * shares
+            if side == "BUY":
+                bought[i] += shares * px
             n_act[i] += 1
             vol[i] += shares * px
             log.append({"window_ts": windows[i], "t": X["t"].iat[row_i], "action": a, "price": px,

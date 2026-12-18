@@ -27,19 +27,55 @@ A taker bot, 7 days, evaluated on its 606 most recent windows. The model never s
 
 | | Clone | Readable rules | Naive baseline |
 |---|---|---|---|
-| **Overall fidelity** (action F1, ±5 s) | **50%** [45–54] | 35% [29–40] | 16% [12–19] |
+| **Timing given the bot's real history** (action F1, ±5 s) | **50%** [45–54] | 35% [29–40] | 16% [12–19] |
 | Wallet actions reproduced | 47% | 24% | 18% |
 | Same net direction | 100% | 100% | 94% |
 | Volume vs the real wallet | 94% | 67% | 168% |
 | PnL (USDC) | +3.67 [−3.58, +9.66] | −1.99 | −10.97 |
 
-The real wallet made +0.88 [−5.77, +7.46] on the same windows. This bot bets about 1$ every time, so conditional
+This single-bot example predates the closed-loop metric: its F1 feeds the policy the bot's real position at every
+step, which flatters busy bots (see [Cloning 30 bots](#cloning-30-bots)). The real wallet made +0.88 [−5.77, +7.46] on the same windows. This bot bets about 1$ every time, so conditional
 sizing changes little here: the median-size clone made +3.02 with 85% of the wallet's volume.
 
 What we learned:
-- The clone reproduces half of the bot's actions at the right time, always in the right direction. That is 3× more faithful than the naive rule.
+- Given the bot's history, the clone times half of its actions correctly, always in the right direction. That is 3× more faithful than the naive rule.
 - This bot wins **86% of its windows yet has no measurable edge**. It buys the favourite at ~0.91, and one loss wipes out about ten wins.
 - **Makers are much harder to clone**: see [below](#maker-cloning-what-we-tried-and-why-it-fails).
+
+## Cloning 30 bots
+
+![Cloning 30 Polymarket bots: fidelity vs a naive rule](docs/batch_fidelity.png)
+
+`pmclone batch --days 7 --top 30` on 10–17 Dec 2026: out of 58 eligible taker wallets (≥ 100 actions, ≥ 50% taker
+fills), the 30 most consistent were cloned and tested on their last 606 windows. No wallet was dropped. Wallets are
+anonymised as T01–T30.
+
+**Fidelity measures timing, not profitability.** It is the F1 score of the clone's actions against the bot's, counted
+as a match when within ±1 decision slot (5 s). The clone trades *on its own*: its own position, its own history.
+A clone with high fidelity buys and sells at the right moments; that says nothing about whether it makes money.
+
+| | Median fidelity (IQR) | Beats the naive rule* | Worse than it* | Clone too passive | Clone PnL compatible with the bot's |
+|---|---|---|---|---|---|
+| Open-loop F1 (fed the bot's real history) | 0.52 (0.45–0.59) | 28 / 30 | 0 | 11 | 24 / 30 |
+| Closed-loop F1, all features | 0.34 (0.18–0.49) | 23 / 30 | 6 | 11 | 24 / 30 |
+| + feature set chosen per bot | 0.49 (0.37–0.53) | 26 / 30 | 3 | 3 | 22 / 30 |
+| + sizing on the same features, buys capped | **0.48** (0.36–0.53) | **26 / 30** | 3 | 3 | 22 / 30 |
+
+\* Significant at 95% (paired bootstrap over windows). Naive rule: once per window, at the bot's usual time, buy the favourite.
+
+What we learned:
+- **Scoring open-loop flattered the busy bots.** Fed the bot's real position and action count, a clone learns
+  "keep going once you've started" and scores up to 0.95. Trading on its own, the same clone never places a first
+  trade: five clones scored 0.00–0.02.
+- **Fewer features fixed most of it.** For each bot the feature set is chosen on the last 20% of the *training*
+  windows (closed-loop F1, test set untouched): market only for 20 bots, market + position for 3, all features for 7.
+  Three of those five dead clones went to 0.51–0.83; the other two (T09, T11) still never start trading.
+- **Timing is not edge.** Clone PnL is compatible with the bot's in 22 of 30, but often by wide intervals, and some
+  well-timed clones of busy bots lose thousands where the bot made money. Sizing on the same features and capping
+  buys per window at the bot's 95th percentile brought volume closer (median 94% of the bot's, from 115%) but did not
+  change PnL compatibility. Only 4 of the 30 bots made a profit distinguishable from luck on the test windows.
+- **Regular bots are easier to clone.** The only characteristic that predicts fidelity after Holm correction for 11
+  tests is how regular the bot's entry time is (Spearman ρ −0.60, p 0.006). Activity, price and size do not.
 
 ## Quick start
 
@@ -101,14 +137,14 @@ cancelled orders that never appear on-chain. Cloning makers properly needs a rec
    - last Polymarket price and recent volume;
    - `fair_up`: the probability that Up wins under a random walk. It accounts for the fact that markets resolve on a **60-second Chainlink TWAP**, so part of the final average is already known in the last minute. The Binance proxy agrees with the official outcome in ~98% of windows.
 3. **Cloning**
-   - *Taker mode* ([clone.py](pmclone/clone.py)): a gradient-boosting policy picks `wait / buy / sell × Up / Down` every 5 s, with its own position as state. Its activity threshold is calibrated on out-of-fold predictions. **Size is conditional**: a second model regresses log(USDC per action) on the same state plus the chosen action, with Duan's smearing correction (so large bets aren't shrunk to the median) and clipping to the sizes seen in training. It falls back to the median below 30 actions. A depth-4 tree gives human-readable rules.
+   - *Taker mode* ([clone.py](pmclone/clone.py)): a gradient-boosting policy picks `wait / buy / sell × Up / Down` every 5 s. Its feature set (market only; + own position; + own action count) is chosen per wallet by closed-loop F1 on the last 20% of training windows. Its activity threshold is calibrated on out-of-fold predictions. **Size is conditional**: a second model regresses log(USDC per action) on the same features plus the chosen action, with Duan's smearing correction (so large bets aren't shrunk to the median) and clipping to the sizes seen in training. It falls back to the median below 30 actions, and total buys per window are capped at the wallet's 95th percentile from training. A depth-4 tree gives human-readable rules.
    - *Maker mode* ([maker.py](pmclone/maker.py)):
      - A price model learns the bid per side.
      - A quoting model learns *when* the wallet quotes, from **negative examples inferred from the tape**. Only slots where a taker traded strictly through the wallet's typical bid are labelled: the wallet got filled → quoting, no fill → not quoting. The reference bid is predicted out-of-fold, and features use only data strictly before each slot.
      - An optional **inventory pair cap**: holding one side at average cost c, bid the other side at most `pair_cap − c` (default 0.97).
      - Bids are replayed against the real trade tape and filled only when a taker trades through them (`--queue back`) or at them (`--queue touch`).
      - PnL is split into **hedged** (matched Up+Down pairs) and **directional**, for both the wallet and the clone.
-4. **Evaluation**: train on the first 70% of windows, test on the last 30%, with a paired bootstrap over windows. Old and new variants run side by side (median-size vs conditional-size taker clone; maker v1 vs v2 vs v2 + pair cap). The verdict explicitly flags a clone that is **too passive** (< 50% of the wallet's windows) or **undersized** (< 25% of its volume) instead of calling its PnL "compatible".
+4. **Evaluation**: train on the first 70% of windows, test on the last 30%, with a paired bootstrap over windows. Taker fidelity is **closed-loop**: the clone's own simulated actions vs the wallet's (±1 slot); the open-loop score is reported as "timing given the bot's real history". Old and new variants run side by side (median-size vs conditional-size taker clone; maker v1 vs v2 vs v2 + pair cap). The verdict explicitly flags a clone that is **too passive** (< 50% of the wallet's windows) or **undersized** (< 25% of its volume) instead of calling its PnL "compatible".
 5. **Scanner** ([scan.py](pmclone/scan.py)): samples windows, collects participants, rebuilds each candidate's PnL and ranks by **consistency** (t-statistic of per-window PnL), not raw profit.
 
 ## Project layout
@@ -126,7 +162,7 @@ pmclone/
   pipeline.py    end-to-end analysis used by CLI and app
   report.py      charts and HTML report
   app.py         Streamlit web app
-  cli.py         `pmclone analyze | scan | ui`
+  cli.py         `pmclone analyze | scan | batch | ui`
 tests/           offline unit tests (pytest)
 ```
 

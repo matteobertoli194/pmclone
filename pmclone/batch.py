@@ -427,11 +427,11 @@ def fidelity_chart(summary: pd.DataFrame, path: Path, title: str = "Cloning 30 P
                    footer: str = "") -> Path:
     """Phone-readable dot plot (4:5, 1200×1500 px): one row per wallet sorted by clone F1 (closed-loop),
     95% CI bar, naive-baseline marker, hollow open-loop marker ("timing given the bot's real history"),
-    dots coloured by the bot's actions per window (log scale), dashed median line."""
+    dots coloured by regularity of entry time (spread of first-entry time), dashed median line."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    from matplotlib.colors import LinearSegmentedColormap, LogNorm
+    from matplotlib.colors import LinearSegmentedColormap, Normalize
     from matplotlib.lines import Line2D
 
     df = summary.copy()
@@ -449,9 +449,9 @@ def fidelity_chart(summary: pd.DataFrame, path: Path, title: str = "Cloning 30 P
     # failed wallets sit at the bottom with a label, so every wallet is visible
     rows = list(failed["id"]) + list(ok["id"])
     y = {rid: i for i, rid in enumerate(rows)}
-    cmap = LinearSegmentedColormap.from_list("busy", BLUE_RAMP)  # more actions per window = darker
-    apw = ok["actions_per_window"].astype(float).clip(lower=1.0)
-    norm = LogNorm(vmin=1.0, vmax=max(float(apw.max()), 30.0))
+    cmap = LinearSegmentedColormap.from_list("regularity", BLUE_RAMP[::-1])  # low spread (regular) = dark
+    spread = ok["entry_spread_s"].astype(float)
+    norm = Normalize(vmin=float(spread.min()), vmax=float(spread.quantile(0.95)))
 
     for x in (0, 0.25, 0.5, 0.75, 1.0):
         ax.axvline(x, color=GRID, lw=0.8, zorder=0)
@@ -460,7 +460,7 @@ def fidelity_chart(summary: pd.DataFrame, path: Path, title: str = "Cloning 30 P
     ax.scatter(ok["f1_baseline"], yy, marker="|", s=160, linewidths=2.2, color=INK2, zorder=2)
     if "f1_open" in ok:
         ax.scatter(ok["f1_open"], yy, marker="o", s=70, facecolors="none", edgecolors=INK2, linewidths=1.4, zorder=2)
-    ax.scatter(ok["f1"], yy, c=apw, cmap=cmap, norm=norm, s=110,
+    ax.scatter(ok["f1"], yy, c=spread.clip(upper=norm.vmax), cmap=cmap, norm=norm, s=110,
                edgecolors="white", linewidths=1.6, zorder=3)
     for r in failed.itertuples():
         ax.text(0.01, y[r.id], "analysis failed", va="center", fontsize=11, color=INK2, style="italic")
@@ -492,11 +492,9 @@ def fidelity_chart(summary: pd.DataFrame, path: Path, title: str = "Cloning 30 P
     cb = fig.colorbar(plt.cm.ScalarMappable(norm=norm, cmap=cmap), cax=cax)
     cb.outline.set_visible(False)
     cb.ax.tick_params(labelsize=10, colors=INK2, length=0)
-    ticks = [t for t in (1, 3, 10, 30) if norm.vmin <= t <= norm.vmax]
-    cb.minorticks_off()
-    cb.set_ticks(ticks)
-    cb.set_ticklabels([str(t) for t in ticks])
-    cax.set_title("Bot's\nactions\nper window", fontsize=12, color=INK2, loc="left", pad=8)
+    cb.set_ticks([norm.vmin, norm.vmax])
+    cb.set_ticklabels(["regular", "irregular"])
+    cax.set_title("Entry\ntime", fontsize=12, color=INK2, loc="left", pad=8)
 
     fig.text(0.04, 0.955, title, fontsize=19, fontweight="bold", color=INK, ha="left", va="top")
     fig.text(0.04, 0.905, f"The clone beats the naive rule in {beats} of {n_all} bots · median fidelity {med:.2f}",
