@@ -121,6 +121,13 @@ def cmd_baserate(a):
     return 0
 
 
+def cmd_crosscheck(a):
+    from .official import run
+
+    run(a.report, a.end, a.min_windows, a.workers, log=log)
+    return 0
+
+
 def cmd_ui(a):
     app = Path(__file__).with_name("app.py")
     return subprocess.call([sys.executable, "-m", "streamlit", "run", str(app), "--server.headless", "false"])
@@ -129,7 +136,7 @@ def cmd_ui(a):
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     # backwards compatible: `pmclone 0x...` == `pmclone analyze 0x...`
-    if argv and argv[0] not in {"analyze", "scan", "batch", "profitable", "study", "baserate", "ui", "-h", "--help"}:
+    if argv and argv[0] not in {"analyze", "scan", "batch", "profitable", "study", "baserate", "crosscheck", "ui", "-h", "--help"}:
         argv = ["analyze"] + argv
 
     ap = argparse.ArgumentParser(prog="pmclone", description="Analyse and clone Polymarket BTC 5-minute traders.")
@@ -216,6 +223,14 @@ def main(argv=None):
     br.add_argument("--out", type=Path, default=None)
     br.add_argument("--workers", type=int, default=8)
     br.set_defaults(fn=cmd_baserate)
+
+    cc = sub.add_parser("crosscheck", help="compare a study's survivor PnL with Polymarket's /v2/user-pnl; "
+                                           "size of the week-1 universe and its volume share")
+    cc.add_argument("report", type=Path, help="study report folder, e.g. reports/study_20261210_2055")
+    cc.add_argument("--end", type=int, required=True, help="end of week 3, as passed to `study`")
+    cc.add_argument("--min-windows", type=int, default=100)
+    cc.add_argument("--workers", type=int, default=4)
+    cc.set_defaults(fn=cmd_crosscheck)
 
     ui = sub.add_parser("ui", help="launch the web app")
     ui.set_defaults(fn=cmd_ui)

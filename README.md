@@ -9,7 +9,7 @@ behaviour be copied?
 
 ![Strategy map of the 13 consistently profitable wallets](docs/study_map.png)
 
-**Headline results** (19 Nov – 10 Dec 2026, 3,530 wallets):
+**Headline results** (19 Nov – 10 Dec 2026; 3,530 wallets tested, holding 78% of taker volume):
 - **Consistent profit is rare and mostly a maker game.** 13 wallets were significantly profitable in two consecutive
   weeks after a Benjamini-Hochberg correction: 11 makers, 2 takers, out of 1,137 makers and 2,393 takers.
 - **Only one strategy keeps working.** Buying the side that is already at **0.99+ in the last ~30 seconds** with resting
@@ -18,7 +18,9 @@ behaviour be copied?
 - **That edge is real, not luck.** Across 11,021 markets over 6 weeks, a resting bid filled at 0.99 in the last 30 s
   lost only **0.16%** of the time [0.10%, 0.26%]: **+0.85% per $** [+0.75%, +0.91%]. Takers paying 0.99 had no edge.
 - **Two-sided "market making" from the open did not hold up**: 0 of 7 such wallets were significantly profitable in
-  week 3, and maker rebates are too small to change that.
+  week 3, and rebates, even the amounts Polymarket actually credited, do not change that.
+- **Our PnL matches Polymarket's own.** For accounts that trade only BTC 5m, our weekly PnL and the official
+  `/v2/user-pnl` series agree to a correlation of 0.998; all 13 survivors are in profit in weeks 1 and 2 by both.
 - **Copying is not the same as earning.** Clones copy *when* taker bots trade (26 of 30 beat a naive rule), but priced
   at what real takers paid, only 1 of 30 clones made money significantly, and 0 clones of profitable bots did.
 
@@ -34,6 +36,9 @@ behaviour be copied?
 
 - **Universe:** every wallet, maker or taker, that traded at least 100 of the 2,016 week-1 markets, collected from the
   participants of *all* markets. A wallet is a "taker" if at least half of its week-1 volume was taker fills.
+  **19,184** distinct wallets traded at least one week-1 market (9,150 traded fewer than 10, 3,059 just one); the
+  **3,530** kept (18%) account for **78%** of week-1 taker volume (36.7M$ of 47.4M$) and about **90%** of volume
+  counted on both sides of each fill. The filter drops the many occasional wallets, not the volume.
 - **Selection:** a wallet passes a week if its mean PnL per window is above zero with a one-sided p-value that survives
   **Benjamini-Hochberg at 5%** across every wallet tested that week, *and* its 95% bootstrap interval of total PnL
   is above zero. It must pass weeks 1 and 2.
@@ -124,8 +129,45 @@ Week 3 falls under the tiers.
   200,000$ of 30-day maker volume (a lower bound: we only see their BTC 5m fills).
 - **Under the old 20% pool:** Type B makers would get **+116$ to +455$** a week, which turns S07 from −340$ to about
   +29$ but changes no significance verdict. Type A gets **0.05$ to 20$**: at 0.99, `p × (1 − p)` is tiny.
+- **What Polymarket actually credited** (from `/v2/user-pnl`, next section) is more than the tier rules predict: in
+  week 3, maker rebates of 59$ to 311$ went to S01, S03, S06 and S07, which our tier estimate puts at zero, and S01 also
+  received **1,434$ of taker rebates**, a programme we did not model. In total, the 13 accounts were credited 2,372$ in
+  week 3. These figures are account-wide and credit timing is daily, so they are approximate per week.
 
-Rebates do not explain who is profitable.
+Even the credited amounts do not flip any week-3 verdict: S01's interval stays below zero at the low end
+(−2,514$ + 1,615$), and S07 stays negative. Rebates do not explain who is profitable.
+
+## Cross-check: Polymarket's own PnL
+
+`pmclone crosscheck <report> --end <time>` fetches Polymarket's official PnL series (`/v2/user-pnl`) for each
+survivor and cuts it into the study weeks. This is a different measure from ours, so it should not match exactly:
+
+- it covers **every market** the account traded, not only BTC 5m, and may combine several wallets of one account;
+- it is computed from daily points at 00:00 UTC, so its weeks start 3 h 05 min after ours (20:55 UTC);
+- "Polymarket" below is `position_pnl` (realised + unrealised, without rebates); rebates are shown separately.
+
+| Wallet | Type | Ours wk 1 / 2 / 3 ($) | Polymarket wk 1 / 2 / 3 ($) | Rebates credited wk 3 ($) | Their volume ÷ our BTC 5m volume |
+|---|---|---|---|---|---|
+| S01 | B | +6,383 / +12,297 / +1,820 | +5,953 / +12,124 / +1,717 | 1,615 | 1.0× |
+| S02 | B | +8,763 / +9,076 / +1,151 | +10,189 / +11,760 / +409 | 131 | 1.3× |
+| S03 | B | +2,515 / +6,499 / −1,254 | +3,063 / +6,809 / −95 | 59 | 2.6× |
+| S04 | B | +1,330 / +1,920 / +1,276 | +1,307 / +2,055 / +1,516 | 0 | 1.0× |
+| S05 | A | +1,695 / +1,699 / +2,639 | +1,476 / +2,499 / +5,431 | 71 | 2.0× |
+| S06 | B | +1,609 / +1,695 / −1,887 | +3,484 / +3,689 / +799 | 315 | 3.1× |
+| S07 | B | +2,105 / +1,458 / −340 | +2,178 / +1,386 / −455 | 181 | 1.0× |
+| S08 | B | +588 / +1,388 / −799 | +218 / +1,120 / −520 | 0 | 1.0× |
+| S09 | A | +860 / +868 / +1,752 | +396 / +1,206 / +1,405 | 0 | 1.4× |
+| S10 | A | +147 / +135 / +69 | +146 / +146 / +63 | 0 | 1.0× |
+| S11 | A | +20 / +43 / −3 | +32 / +16 / −42 | 0 | 3.5× |
+| S12 | A | +31 / +31 / +11 | +58 / +62 / −229 | 0 | 1.9× |
+| S13 | A | +7 / +6 / +5 | +7 / +6 / +5 | 0 | 1.0× |
+
+- **All 13 are in profit in both selection weeks by Polymarket's own numbers too.**
+- **Where the account trades only BTC 5m** (volume ratio about 1.0×: S01, S04, S07, S08, S10, S13), the two series agree
+  closely: across 18 wallet-weeks, 29,795$ ours vs 28,975$ official, correlation 0.998, median gap 88$.
+- **The sign agrees in 37 of 39 wallet-weeks.** The two disagreements (S06 and S12 in week 3) are accounts with 2–3×
+  more volume outside BTC 5m, so their official figure includes markets we did not study.
+- **Rebates add little except for S01** (see [Maker rebates](#maker-rebates)).
 
 ## Cloning (secondary)
 
@@ -262,6 +304,7 @@ pmclone batch --days 7 --top 30      # clone the top 30 takers, compare fidelity
 pmclone profitable --end <unix time> # select profitable takers, confirm, clone, test on a new week
 pmclone study --end <unix time>      # who is consistently profitable, and what they do (3 weeks)
 pmclone baserate --start <t> --end <t> # how often a side trading at >= 0.99 in the last 30 s loses
+pmclone crosscheck reports/study_<stamp> --end <unix time>  # vs Polymarket's /v2/user-pnl
 ```
 
 `analyze` accepts a username, a `polymarket.com/@name` URL or a `0x…` address. The first run on a new period
@@ -308,10 +351,11 @@ pmclone/
   profitable.py  select / confirm / clone profitable takers over three weeks
   study.py       who is consistently profitable, week-3 profiles, strategy types, rebates
   baserate.py    loss rate of near-certain sides in the last seconds
+  official.py    cross-check against Polymarket's /v2/user-pnl; week-1 universe size and volume share
   pipeline.py    end-to-end analysis used by CLI and app
   report.py      charts and HTML report
   app.py         Streamlit web app
-  cli.py         `pmclone analyze | scan | batch | profitable | study | baserate | ui`
+  cli.py         `pmclone analyze | scan | batch | profitable | study | baserate | crosscheck | ui`
 tests/           offline unit tests (pytest)
 ```
 
@@ -320,7 +364,8 @@ tests/           offline unit tests (pytest)
 - Only executed fills are public. Cancelled orders and unfilled quotes are invisible, so makers can be cloned only partially.
 - There is no historical order book. Taker clones pay what other takers paid in the same 5 s slot, which approximates but does not observe the price that was available; maker queue position is modelled, not observed.
 - BTC comes from Binance as a proxy for the Chainlink TWAP used for resolution.
-- PnL excludes rebates unless stated. Maker rebates are estimated from the published rules, with the tier computed from BTC 5m fills only.
+- PnL excludes rebates unless stated. Maker rebates are estimated from the published rules, with the tier computed from BTC 5m fills only; the amounts Polymarket actually credited (account-wide) were higher, and include taker rebates we did not model.
+- Our PnL is reconstructed from public fills. Polymarket's official series agrees closely for accounts that trade only BTC 5m; for the others it is not a like-for-like check.
 - "Consistently profitable" means two significant weeks out of two, then one unseen week; three weeks is short, and Type A's rare losses need many weeks to measure precisely.
 
 This is a research and data-analysis project. It is **not financial advice**. Check whether Polymarket is available in your jurisdiction before trading.

@@ -593,3 +593,16 @@ def test_maker_rebates_tiers_and_fee_equivalent():
     assert r["maker_fee_equivalent"] == pytest.approx(0.05 * (1000 * 0.25 + 1000 * 0.99 * 0.01))
     assert r["rebate_legacy_pool"] == pytest.approx(0.2 * r["maker_fee_equivalent"])
     assert r["rebate_tier_rate"] == 0 and r["rebate_tiered"] == 0          # far below $200k
+
+
+def test_official_weekly_deltas_align_to_midnight_and_keep_nulls():
+    from pmclone.official import day_after, weekly_deltas
+
+    assert day_after(86400 * 10) == 86400 * 10
+    assert day_after(86400 * 10 + 1) == 86400 * 11
+    pts = pd.DataFrame({"position_pnl": [0.0, 5.0, 12.0], "maker_rebate": [1.0, None, 3.0]},
+                       index=[0, 86400, 172800])
+    d = weekly_deltas(pts, [0, 86400, 172800])
+    assert d[0]["position_pnl"] == 5.0 and d[1]["position_pnl"] == 7.0
+    assert np.isnan(d[0]["maker_rebate"]) and np.isnan(d[1]["maker_rebate"])   # null = not covered, never zero
+    assert np.isnan(weekly_deltas(pts, [0, 999])[0]["position_pnl"])           # boundary without a point
