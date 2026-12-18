@@ -561,3 +561,35 @@ def test_reaction_counts_selling_the_other_side_as_the_same_bet():
     tape = pd.DataFrame({"ts": [e + 2], "outcome": "Down", "side": "SELL", "price": 0.4, "size": [10.0]})
     tr = trades([(e + 2, "SELL", "Down", 0.4, 10, True)])
     assert reaction(tr, {T0: tape}, btc)["reaction_lag_s"] == 2
+
+
+# ------------------------------------------------------------------ base rate (Type A)
+
+def test_base_rate_first_crossing_and_per_dollar():
+    from pmclone import baserate
+    mk = {T0: Market("a", T0, "0xa", "1", "2", "Up", 0.05), T0 + 300: Market("b", T0 + 300, "0xb", "1", "2", "Down", 0.05)}
+    tapes = {
+        # market 1: Up wins; maker buys Up at 0.99 (taker SELL) 20 s before close; an early trade is ignored
+        T0: pd.DataFrame({"ts": [T0 + 200, T0 + 280], "outcome": ["Up", "Up"], "side": ["SELL", "SELL"],
+                          "price": [0.995, 0.99], "size": [100.0, 100.0]}),
+        # market 2: Up trades at 0.995 10 s before close but Down wins (a reversal)
+        T0 + 300: pd.DataFrame({"ts": [T0 + 590], "outcome": ["Up"], "side": ["SELL"], "price": [0.995], "size": [10.0]}),
+    }
+    q = baserate.qualifying_trades(tapes, mk, last_s=30, p_min=0.99)
+    assert len(q) == 2 and q["won"].tolist() == [True, False]
+    fc = baserate.first_crossing(q, 0.99, "maker")
+    assert fc["markets"] == 2 and fc["losses"] == 1 and fc["break_even_price"] == 0.5
+    assert fc["return_per_usd"] == pytest.approx(0.5 / 0.99 - 1)
+    d = baserate.per_dollar(q, 0.99, 1.0001, "maker", n_boot=50)
+    assert d["return_per_usd"] == pytest.approx((100 * 0.01 - 10 * 0.995) / (99 + 9.95))
+
+
+def test_maker_rebates_tiers_and_fee_equivalent():
+    from pmclone.study import maker_rebates, rebate_tier
+    assert rebate_tier(1e5) == 0 and rebate_tier(2e5) == 0.03 and rebate_tier(5e6) == 0.10 and rebate_tier(2e7) == 0.15
+    tr = trades([(T0 + 10, "BUY", "Up", 0.5, 1000, False), (T0 + 20, "BUY", "Up", 0.99, 1000, False),
+                 (T0 + 30, "BUY", "Up", 0.5, 1000, True)])                     # taker fill: no rebate
+    r = maker_rebates(tr, T0, T0)
+    assert r["maker_fee_equivalent"] == pytest.approx(0.05 * (1000 * 0.25 + 1000 * 0.99 * 0.01))
+    assert r["rebate_legacy_pool"] == pytest.approx(0.2 * r["maker_fee_equivalent"])
+    assert r["rebate_tier_rate"] == 0 and r["rebate_tiered"] == 0          # far below $200k

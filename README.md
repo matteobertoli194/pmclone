@@ -1,41 +1,145 @@
 # pmclone
 
-**Reverse-engineer and backtest the strategy of any Polymarket trader on Bitcoin "Up or Down – 5 minute" markets, using only public data.**
+**What do *profitable* bots on Polymarket's Bitcoin "Up or Down – 5 minute" markets actually do?**
 
-Give it a username or a wallet address. pmclone rebuilds every trade the wallet made and the market state at each second
-(BTC price, time left, Polymarket odds). It then trains a model that imitates the wallet's decisions and replays that
-model on windows it has never seen. Each result comes with a confidence interval and a comparison against simple
-baselines, so you can tell what the clone actually learned from what is luck.
+pmclone rebuilds, from public on-chain data only, every trade of every wallet in these markets, the market state at
+each second, and each wallet's profit. It then asks three questions, each with confidence intervals and corrections
+for testing thousands of wallets: who is *consistently* profitable, what do those wallets do, and can their
+behaviour be copied?
+
+![Strategy map of the 13 consistently profitable wallets](docs/study_map.png)
+
+**Headline results** (19 Nov – 10 Dec 2026, 3,530 wallets):
+- **Consistent profit is rare and mostly a maker game.** 13 wallets were significantly profitable in two consecutive
+  weeks after a Benjamini-Hochberg correction: 11 makers, 2 takers, out of 1,137 makers and 2,393 takers.
+- **Only one strategy keeps working.** Buying the side that is already at **0.99+ in the last ~30 seconds** with resting
+  orders. 5 of the 6 wallets doing it stayed significantly profitable in the third, unseen week; their margin is
+  0.1–1% of volume.
+- **That edge is real, not luck.** Across 11,021 markets over 6 weeks, a resting bid filled at 0.99 in the last 30 s
+  lost only **0.16%** of the time [0.10%, 0.26%]: **+0.85% per $** [+0.75%, +0.91%]. Takers paying 0.99 had no edge.
+- **Two-sided "market making" from the open did not hold up**: 0 of 7 such wallets were significantly profitable in
+  week 3, and maker rebates are too small to change that.
+- **Copying is not the same as earning.** Clones copy *when* taker bots trade (26 of 30 beat a naive rule), but priced
+  at what real takers paid, only 1 of 30 clones made money significantly, and 0 clones of profitable bots did.
+
+## The study
+
+`pmclone study --end <time>` uses three consecutive weeks, each for one purpose:
+
+| Week | Dates (UTC) | Used for |
+|---|---|---|
+| 1 | 19 Nov 20:55 → 26 Nov 20:55 | Selection |
+| 2 | 26 Nov 20:55 → 3 Dec 20:55 | Confirmation |
+| 3 | 3 Dec 20:55 → 10 Dec 20:55 | Profiling (never used for selection) |
+
+- **Universe:** every wallet, maker or taker, that traded at least 100 of the 2,016 week-1 markets, collected from the
+  participants of *all* markets. A wallet is a "taker" if at least half of its week-1 volume was taker fills.
+- **Selection:** a wallet passes a week if its mean PnL per window is above zero with a one-sided p-value that survives
+  **Benjamini-Hochberg at 5%** across every wallet tested that week, *and* its 95% bootstrap interval of total PnL
+  is above zero. It must pass weeks 1 and 2.
+- **Profiles** are computed on week 3 only. No wallet is dropped from the outputs; wallets are anonymised (S01–S13).
+
+![Funnel: makers vs takers](docs/study_funnel.png)
+
+| | Takers | Makers | All |
+|---|---|---|---|
+| ≥ 100 windows in week 1 | 2,393 | 1,137 | 3,530 |
+| Significant in week 1 | 15 | 22 | 37 |
+| **Significant in weeks 1 and 2** | **2** | **11** | **13** |
+| Significantly profitable in week 3 | 0 | 5 | 5 |
+
+## Two strategy types
+
+Survivors were grouped by behaviour only (taker share, prices, timing, activity, size, buying both sides, selling),
+not by profit: Ward clustering, 2 types by silhouette (3 fit almost as well).
+
+![When they enter and what they pay](docs/study_timing.png)
+
+**Type A: last-seconds near-certainty buyers** (S05, S09, S10, S11, S12, S13). Mostly resting bids at **0.99–0.999**
+on the side that is already winning, filled in the **last ~30 seconds** (median first fill 28 s before the close).
+One side per window, 1–8 fills per window. They win 91–100% of windows and earn **0.1–1% of volume**.
+
+**Type B: two-sided early traders** (makers S02, S03, S04, S06, S07; takers S01, S08). Buy **both Up and Down** from
+the open (median first fill 270 s before the close), at 0.54–0.78, in ~4$ fills, ~9 per window. Pairs bought for less
+than 1$ earn money; the unmatched shares lose it. The two takers react to a BTC move about 8 s after it, while the
+first taker reacts within 1 s, so they are not winning a speed race. S08 splits USDC into Up+Down pairs and sells one
+side.
+
+Week 3 (unseen), PnL in $ with 95% bootstrap intervals:
+
+| | Type | Role | Week-3 PnL | ROI on volume | Green days | Max drawdown |
+|---|---|---|---|---|---|---|
+| S05 | A | maker | **+2,639** [+2,215, +3,100] | +1.04% | 8/8 | 0 |
+| S09 | A | maker | **+1,752** [+1,532, +1,975] | +0.46% | 8/8 | 0 |
+| S10 | A | maker | **+69** [+9, +124] | +0.08% | 6/8 | 30 |
+| S12 | A | maker | **+11** [+10, +13] | +0.10% | 7/7 | 0 |
+| S13 | A | maker | **+5** [+5, +5] | +0.10% | 8/8 | 0 |
+| S11 | A | maker | −3 [−18, +7] | −0.39% | 4/6 | 6 |
+| S01 | B | taker | +1,820 [−2,514, +6,492] | +0.49% | 5/8 | 1,488 |
+| S04 | B | maker | +1,276 [−241, +2,711] | +3.88% | 5/6 | 380 |
+| S02 | B | maker | +1,151 [−729, +3,035] | +1.18% | 6/8 | 727 |
+| S07 | B | maker | −340 [−2,324, +1,689] | −0.23% | 6/8 | 1,150 |
+| S08 | B | taker | −799 [−1,341, −254] | −0.37% | 4/8 | 1,154 |
+| S03 | B | maker | −1,254 [−5,399, +3,006] | −2.03% | 4/8 | 3,287 |
+| S06 | B | maker | −1,887 [−3,243, −583] | −1.44% | 2/5 | 2,231 |
+
+Two of the seven Type B wallets lost money *significantly* in week 3, one week after being selected as consistently
+profitable.
+
+![Where the profit comes from: hedged pairs vs directional](docs/study_pnl_sources.png)
+
+## Is Type A an edge, or did they just avoid a reversal?
+
+`pmclone baserate`: every BTC 5m market from 5 Nov to 17 Dec 2026 (12,097 resolved markets, 6 weeks, wider than the
+study). In each market, take the **first** trade at or above a price with at most 30 seconds left, and check whether
+that side lost. One observation per market; 95% Clopper-Pearson intervals.
+
+| Bought at | Who bought | Markets | Losses | Loss rate | Break-even price | Return per $ |
+|---|---|---|---|---|---|---|
+| ≥ 0.99 | resting bid (maker) | 10,987 | 18 | **0.16%** [0.10, 0.26] | 0.9984 | **+0.85%** [+0.75, +0.91] |
+| ≥ 0.99 | taker paying the ask | 2,358 | 26 | 1.10% [0.72, 1.61] | 0.9890 | −0.10% [−0.62, +0.28] |
+| ≥ 0.995 | anyone | 4,095 | 0 | 0% [0, 0.09] | ≥ 0.9991 | +0.41% to +0.50% |
+| ≥ 0.999 | anyone | 4,088 | 0 | 0% [0, 0.09] | ≥ 0.9991 | +0.01% to +0.10% |
+
+Weighting every qualifying trade by dollars gives the same picture: resting bids filled at 0.99–0.995 earned **+0.92%
+per $** [+0.82%, +0.98%] on 2.6 M$; takers paying 0.99–0.995 earned +0.12% [−0.42%, +0.56%].
+
+- **The edge is real for makers at 0.99**: 18 losses in almost 11,000 markets, far below the 1% that 0.99 implies.
+  It is also *who* trades that matters: when a taker sells into a 0.99 bid, the side almost never loses; when a taker
+  pays 0.99, it loses about 1 time in 90, which is roughly the price.
+- **Type A bots are not just lucky, but they are exposed.** At a 0.16% loss rate, a bot trading 155 windows a week
+  (S05) expects a loss about once every 4 weeks, and one loss at 0.99 costs as much as ~100 wins. Their week-3 record
+  (no drawdown) is a good week, not the long-run picture; the long-run margin is ~0.85% per $, close to what they
+  earned.
+- **At 0.999 there is almost nothing left** (at most 0.1% per $), and at 0.995+ fills are rare.
+
+## Maker rebates
+
+Polymarket pays makers a rebate on the *fee equivalent* of their fills, `shares × 0.05 × p × (1 − p)`. On
+20 Nov 2026 23:59 UTC it replaced a daily 20% pool (the `rebateRate: 0.2` still in each market's `feeSchedule`) with
+volume tiers (0 / 3 / 7 / 10 / 15% by 30-day maker weighted volume; [docs](https://docs.polymarket.com/programs/maker-rebates)).
+Week 3 falls under the tiers.
+
+- **Under the tiers that applied:** only S02 reaches a tier (3%): about **+56$** in week 3. Everyone else is below
+  200,000$ of 30-day maker volume (a lower bound: we only see their BTC 5m fills).
+- **Under the old 20% pool:** Type B makers would get **+116$ to +455$** a week, which turns S07 from −340$ to about
+  +29$ but changes no significance verdict. Type A gets **0.05$ to 20$**: at 0.99, `p × (1 − p)` is tiny.
+
+Rebates do not explain who is profitable.
+
+## Cloning (secondary)
+
+Can a model learn a bot's behaviour from its public fills and make money with it? Short answer: it can learn *when* a
+taker bot trades, not how it earns.
+
+**In the study:** only the two taker survivors were worth trying (maker quoting can't be validated from public fills,
+see below). S01's clone (the same bot as P004 below), trained on week 2, lost −9,218$ [−15,146, −2,562] in week 3 while the bot made +1,820$; S08's
+clone never trades on its own.
+
+### Cloning 30 taker bots
 
 ![Cloning 30 Polymarket bots: fidelity vs a naive rule](docs/batch_fidelity.png)
 
-**Headline results** (details below):
-- A clone can copy *when* a taker bot trades: it beats a naive rule in 26 of 30 bots, median fidelity 0.48.
-- It does not copy *the bot's profit*. Priced at what real takers paid, 10 of 30 clones lose money significantly and
-  only 1 makes money significantly.
-- Even bots selected for being profitable two weeks in a row could not be cloned profitably: 0 of 5 clones made money
-  in the following, unseen week.
-
-## Why it's interesting
-
-- **Fully public data.** Every Polymarket fill is on-chain and tied to an address. No keys and no scraping.
-- **Two kinds of traders, two models.**
-  - Takers (who hit existing prices) are cloned as a *policy*: what to do every 5 seconds.
-  - Makers (who rest orders) are cloned as a *quoting policy*: at what price they bid. For a maker, the fill time is decided by the counterparty.
-- **Honest evaluation.**
-  - Time-based train/test split.
-  - The clone is compared with a naive baseline and with a readable decision tree.
-  - Bootstrap confidence intervals on every metric.
-  - An automatic verdict that says when a result is indistinguishable from luck.
-
-## One bot up close
-
-A taker bot that wins **86% of its windows yet has no measurable edge**: it buys the favourite at ~0.91, and one loss
-wipes out about ten wins. Win rate is not profit; every PnL in this project comes with a confidence interval.
-
-**Makers are much harder to clone**: see [below](#maker-cloning-what-we-tried-and-why-it-fails).
-
-## Cloning 30 bots
 
 `pmclone batch --days 7 --top 30` on 10–17 Dec 2026: out of 58 eligible taker wallets (≥ 100 actions, ≥ 50% taker
 fills), the 30 most consistent were cloned and tested on their last 606 windows. No wallet was dropped. Wallets are
@@ -83,9 +187,9 @@ What we learned:
 - **Regular bots are easier to clone.** The only characteristic that predicts fidelity after Holm correction for 11
   tests is how regular the bot's entry time is (Spearman ρ −0.60, p 0.006). Activity, price and size do not.
 
-## Can we clone a profitable bot?
+### Can we clone a profitable taker bot?
 
-`pmclone profitable --end <time>`: three consecutive, never-before-used weeks (19 Nov → 10 Dec 2026), each used once.
+`pmclone profitable --end <time>`: the same three weeks, takers only, without the multiple-testing correction used in the study.
 
 | Step | Wallets |
 |---|---|
@@ -115,23 +219,7 @@ below its 95th percentile) and large bets: all five made their money on typical 
 +32,261] for P004), and all five *lost* money on their large bets, significantly so (e.g. −4,400$ [−6,303, −2,530]).
 The large bets carry 13–27% of each bot's volume.
 
-## Quick start
-
-```bash
-git clone <this repo> && cd pmclone
-pip install -e .
-
-pmclone ui                           # web app
-pmclone analyze <username> --days 7  # one trader → HTML report in reports/
-pmclone scan --days 3                # find and rank BTC 5m traders
-pmclone batch --days 7 --top 30      # clone the top 30 takers, compare fidelity across them
-pmclone profitable --end <unix time> # select profitable takers, confirm, clone, test on a new week
-```
-
-`analyze` accepts a username, a `polymarket.com/@name` URL or a `0x…` address. The first run on a new period
-downloads data (about 1–2 min per day); later runs use the local cache in `data/`.
-
-## Maker cloning: what we tried and why it fails
+### Maker cloning: what we tried and why it fails
 
 A maker bot that only rests buy orders, 7 days, 606 unseen test windows, conservative fills (`--queue back`).
 The real wallet traded 351 of those windows with 10,065$ of volume and made +31 [−632, +648]: hedged pairs
@@ -161,6 +249,24 @@ The real wallet traded 351 of those windows with 10,065$ of volume and made +31 
 **Conclusion.** Public fills reveal *where* a maker quotes, but not *when*. Those decisions live in placed and
 cancelled orders that never appear on-chain. Cloning makers properly needs a recorded live order book.
 
+## Quick start
+
+```bash
+git clone <this repo> && cd pmclone
+pip install -e .
+
+pmclone ui                           # web app
+pmclone analyze <username> --days 7  # one trader → HTML report in reports/
+pmclone scan --days 3                # find and rank BTC 5m traders
+pmclone batch --days 7 --top 30      # clone the top 30 takers, compare fidelity across them
+pmclone profitable --end <unix time> # select profitable takers, confirm, clone, test on a new week
+pmclone study --end <unix time>      # who is consistently profitable, and what they do (3 weeks)
+pmclone baserate --start <t> --end <t> # how often a side trading at >= 0.99 in the last 30 s loses
+```
+
+`analyze` accepts a username, a `polymarket.com/@name` URL or a `0x…` address. The first run on a new period
+downloads data (about 1–2 min per day); later runs use the local cache in `data/`.
+
 ## How it works
 
 ![What the wallet does: BTC move vs time when buying, and edge vs model fair value](docs/context.png)
@@ -185,6 +291,7 @@ cancelled orders that never appear on-chain. Cloning makers properly needs a rec
      - PnL is split into **hedged** (matched Up+Down pairs) and **directional**, for both the wallet and the clone.
 4. **Evaluation**: train on the first 70% of windows, test on the last 30%, with a paired bootstrap over windows. Taker fidelity is **closed-loop**: the clone's own simulated actions vs the wallet's (±1 slot); the open-loop score is reported as "timing given the bot's real history". Old and new variants run side by side (median-size vs conditional-size taker clone; maker v1 vs v2 vs v2 + pair cap). The verdict explicitly flags a clone that is **too passive** (< 50% of the wallet's windows) or **undersized** (< 25% of its volume) instead of calling its PnL "compatible".
 5. **Scanner** ([scan.py](pmclone/scan.py)): samples windows, collects participants, rebuilds each candidate's PnL and ranks by **consistency** (t-statistic of per-window PnL), not raw profit.
+6. **Study** ([study.py](pmclone/study.py)): all participants of every week-1 market, per-week one-sided tests with Benjamini-Hochberg, week-3 profiles (maker/taker share, hedged vs directional PnL, typical vs large bets, entry timing, prices, reaction to BTC moves vs other takers, maker offset, green days, drawdown, rebates), Ward clustering on behaviour. **Base rate** ([baserate.py](pmclone/baserate.py)): first trade at ≥ p in the last 30 s of every market, Clopper-Pearson intervals.
 
 ## Project layout
 
@@ -199,10 +306,12 @@ pmclone/
   scan.py        wallet discovery and ranking
   batch.py       clone many takers, cross-wallet fidelity statistics (anonymised)
   profitable.py  select / confirm / clone profitable takers over three weeks
+  study.py       who is consistently profitable, week-3 profiles, strategy types, rebates
+  baserate.py    loss rate of near-certain sides in the last seconds
   pipeline.py    end-to-end analysis used by CLI and app
   report.py      charts and HTML report
   app.py         Streamlit web app
-  cli.py         `pmclone analyze | scan | batch | profitable | ui`
+  cli.py         `pmclone analyze | scan | batch | profitable | study | baserate | ui`
 tests/           offline unit tests (pytest)
 ```
 
@@ -211,7 +320,8 @@ tests/           offline unit tests (pytest)
 - Only executed fills are public. Cancelled orders and unfilled quotes are invisible, so makers can be cloned only partially.
 - There is no historical order book. Taker clones pay what other takers paid in the same 5 s slot, which approximates but does not observe the price that was available; maker queue position is modelled, not observed.
 - BTC comes from Binance as a proxy for the Chainlink TWAP used for resolution.
-- PnL excludes maker/taker rebates.
+- PnL excludes rebates unless stated. Maker rebates are estimated from the published rules, with the tier computed from BTC 5m fills only.
+- "Consistently profitable" means two significant weeks out of two, then one unseen week; three weeks is short, and Type A's rare losses need many weeks to measure precisely.
 
 This is a research and data-analysis project. It is **not financial advice**. Check whether Polymarket is available in your jurisdiction before trading.
 

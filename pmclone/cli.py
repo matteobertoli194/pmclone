@@ -113,6 +113,14 @@ def cmd_study(a):
     return 0
 
 
+def cmd_baserate(a):
+    from .baserate import run
+
+    out = run(start=a.start, end=a.end, last_s=a.last_seconds, workers=a.workers, out=a.out, log=log)
+    print((out / "first_crossing.csv").read_text())
+    return 0
+
+
 def cmd_ui(a):
     app = Path(__file__).with_name("app.py")
     return subprocess.call([sys.executable, "-m", "streamlit", "run", str(app), "--server.headless", "false"])
@@ -121,7 +129,7 @@ def cmd_ui(a):
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     # backwards compatible: `pmclone 0x...` == `pmclone analyze 0x...`
-    if argv and argv[0] not in {"analyze", "scan", "batch", "profitable", "study", "ui", "-h", "--help"}:
+    if argv and argv[0] not in {"analyze", "scan", "batch", "profitable", "study", "baserate", "ui", "-h", "--help"}:
         argv = ["analyze"] + argv
 
     ap = argparse.ArgumentParser(prog="pmclone", description="Analyse and clone Polymarket BTC 5-minute traders.")
@@ -200,6 +208,14 @@ def main(argv=None):
     st.add_argument("--open", action="store_true")
     st.add_argument("--workers", type=int, default=8)
     st.set_defaults(fn=cmd_study)
+
+    br = sub.add_parser("baserate", help="how often does a side trading at >= 0.99 in the last seconds lose?")
+    br.add_argument("--start", type=int, required=True)
+    br.add_argument("--end", type=int, required=True)
+    br.add_argument("--last-seconds", type=int, default=30)
+    br.add_argument("--out", type=Path, default=None)
+    br.add_argument("--workers", type=int, default=8)
+    br.set_defaults(fn=cmd_baserate)
 
     ui = sub.add_parser("ui", help="launch the web app")
     ui.set_defaults(fn=cmd_ui)

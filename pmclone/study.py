@@ -262,6 +262,40 @@ def profile(u: str, trades: pd.DataFrame, ctx: Context, s3: int, e3: int) -> dic
     return out
 
 
+# ------------------------------------------------------------------ maker rebates
+
+# Polymarket maker rebates (docs.polymarket.com/programs/maker-rebates, changelog 20 Nov 2026):
+# fee_equivalent per maker fill = C x feeRate x p x (1 - p), feeRate 0.05 for BTC 5m.
+# - Until 20 Nov 2026 23:59 UTC: a daily per-market pool of rebateRate (feeSchedule: 0.2) of taker fees,
+#   shared by fee-equivalent. Every fill has one maker and one taker, so the pool's fee-equivalent total
+#   equals the taker fees and each maker gets rebateRate x its own fee-equivalent.
+# - From then on: own fee-equivalent x tier rate, tier from 30-day maker weighted volume C x p x (1 - p).
+REBATE_SWITCH = 1795219140           # 2026-11-20 23:59 UTC
+LEGACY_REBATE_RATE = 0.2             # feeSchedule.rebateRate on BTC 5m markets
+REBATE_TIERS = [(10e6, 0.15), (4e6, 0.10), (1e6, 0.07), (2e5, 0.03), (0.0, 0.0)]
+
+
+def rebate_tier(weighted_volume_30d: float) -> float:
+    return next(r for v, r in REBATE_TIERS if weighted_volume_30d >= v)
+
+
+def maker_rebates(trades: pd.DataFrame, start: int, end: int, fee_rate: float = 0.05) -> dict:
+    """Rebate estimates for the wallet's maker fills in windows [start, end].
+
+    The tier uses the 30 days before `end`, from the fills passed in (BTC 5m only, so it is a lower
+    bound: maker volume in other markets also counts towards the tier)."""
+    mk = trades[~trades["taker"]]
+    pq = mk["size"] * mk["price"] * (1 - mk["price"])
+    in_week = (mk["window_ts"] >= start) & (mk["window_ts"] <= end)
+    last30 = mk["window_ts"] > end + WINDOW - 30 * 86400
+    fee_eq = float(fee_rate * pq[in_week].sum())
+    wv30 = float(pq[last30].sum())
+    tier = rebate_tier(wv30)
+    return {"maker_fee_equivalent": fee_eq, "maker_weighted_volume_30d": wv30, "rebate_tier_rate": tier,
+            "rebate_tiered": fee_eq * tier, "rebate_legacy_pool": fee_eq * LEGACY_REBATE_RATE,
+            "maker_volume": float(mk.loc[in_week, "usdc"].sum())}
+
+
 # ------------------------------------------------------------------ strategy types
 
 CLUSTER_FEATURES = ["taker_share", "both_sides_frac", "buy_vwap", "buy_fav_share", "entry_secs_left",
@@ -390,6 +424,18 @@ def run(end: int, min_windows: int = 100, boot: int = 1000, workers: int = 8, ou
         log(f"{sid[u]} profiled ({time.time() - t0:.0f}s): PnL {p.get('pnl', np.nan):+,.0f} "
             f"taker {p.get('taker_share', np.nan):.0%}")
     prof = pd.DataFrame(profs)
+
+    # maker rebates on week 3 (tier from the 30 days before the end of week 3, BTC 5m fills only)
+    rebs = []
+    for u in surv["wallet"]:
+        try:
+            tr = fetch_user_trades(u, e3 + WINDOW - 30 * 86400 - 3600, e3 + WINDOW)
+            tr = tr[(tr.window_ts > e3 + WINDOW - 30 * 86400) & (tr.window_ts <= e3)]
+            rebs.append({"id": sid[u], **maker_rebates(tr, s3, e3)})
+        except Exception as ex:
+            rebs.append({"id": sid[u], "error": f"{type(ex).__name__}: {ex}"})
+    if rebs and len(prof):
+        prof = prof.merge(pd.DataFrame(rebs), on="id", how="left", suffixes=("", "_rebate"))
 
     # 4. strategy types
     info = {"k": 0}
