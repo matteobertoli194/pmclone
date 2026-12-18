@@ -515,3 +515,49 @@ def test_tape_execution_pays_the_real_price_and_skips_empty_slots():
     assert log["price"].tolist() == pytest.approx([0.62, 0.70])      # no fill in the empty slot
     with pytest.raises(ValueError):
         clone.simulate(pol, ds.drop(columns=["exec_BUY_Up"]))
+
+
+# ------------------------------------------------------------------ profitable-bots study
+
+def test_benjamini_hochberg_matches_definition():
+    from pmclone.study import benjamini_hochberg
+    p = np.array([0.01, 0.04, 0.03, 0.20])
+    q = benjamini_hochberg(p)
+    # sorted: .01 .03 .04 .20 -> .04 .06 .0533 .20 -> monotone from the top: .04 .0533 .0533 .20
+    assert q == pytest.approx([0.04, 0.0533333, 0.0533333, 0.20], rel=1e-4)
+
+
+def test_selection_needs_bh_and_a_positive_ci():
+    from pmclone.study import select
+    df = pd.DataFrame({"p_w1": [1e-6, 1e-6, 0.3, np.nan], "pnl_lo_w1": [5.0, -1.0, 1.0, 9.0]})
+    assert select(df, "w1").tolist() == [True, False, False, False]
+
+
+def test_week_test_and_drawdown():
+    from pmclone.study import max_drawdown, week_test
+    r = week_test(np.r_[np.full(150, 2.0), np.full(50, -1.0)])
+    assert r["p"] < 1e-6 and r["pnl"] == pytest.approx(250.0) and r["windows"] == 200
+    assert max_drawdown([5, -3, -4, 10, -2]) == pytest.approx(7.0)
+
+
+def test_btc_events_and_reaction_lag():
+    from pmclone.study import btc_events, reaction
+    btc = flat_btc(jump_at=T0 + 100, jump=500)        # +500$ on ~100k: about +50 bps
+    ev = btc_events(btc, T0)
+    assert ev and ev[0][1] == 1 and T0 + 100 <= ev[0][0] <= T0 + 110
+    e = ev[0][0]
+    tape = pd.DataFrame({"ts": [e + 1, e + 2, e + 4], "outcome": "Up", "side": "BUY",
+                         "price": 0.6, "size": [10.0, 10.0, 20.0]})
+    tr = trades([(e + 4, "BUY", "Up", 0.6, 20, True)])
+    r = reaction(tr, {T0: tape}, btc)
+    assert r["reaction_lag_s"] == 4 and r["market_first_lag_s"] == 1
+    assert r["reaction_rank"] == pytest.approx(0.5)        # half of the same-side volume came first
+
+
+def test_reaction_counts_selling_the_other_side_as_the_same_bet():
+    from pmclone.study import btc_events, reaction
+    btc = flat_btc(jump_at=T0 + 100, jump=500)
+    e = btc_events(btc, T0)[0][0]
+    tape = pd.DataFrame({"ts": [e + 2], "outcome": "Down", "side": "SELL", "price": 0.4, "size": [10.0]})
+    tr = trades([(e + 2, "SELL", "Down", 0.4, 10, True)])
+    assert reaction(tr, {T0: tape}, btc)["reaction_lag_s"] == 2

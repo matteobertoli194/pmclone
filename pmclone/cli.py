@@ -103,6 +103,16 @@ def cmd_profitable(a):
     return 0
 
 
+def cmd_study(a):
+    from .study import run
+
+    out = run(end=a.end, min_windows=a.min_windows, boot=a.boot, workers=a.workers, out=a.out, log=log, limit=a.limit)
+    print(json.dumps(json.loads((out / "summary.json").read_text())["funnel"], indent=2))
+    if a.open:
+        subprocess.run(["open", str(out / "report.html")], check=False)
+    return 0
+
+
 def cmd_ui(a):
     app = Path(__file__).with_name("app.py")
     return subprocess.call([sys.executable, "-m", "streamlit", "run", str(app), "--server.headless", "false"])
@@ -111,7 +121,7 @@ def cmd_ui(a):
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     # backwards compatible: `pmclone 0x...` == `pmclone analyze 0x...`
-    if argv and argv[0] not in {"analyze", "scan", "batch", "profitable", "ui", "-h", "--help"}:
+    if argv and argv[0] not in {"analyze", "scan", "batch", "profitable", "study", "ui", "-h", "--help"}:
         argv = ["analyze"] + argv
 
     ap = argparse.ArgumentParser(prog="pmclone", description="Analyse and clone Polymarket BTC 5-minute traders.")
@@ -180,6 +190,16 @@ def main(argv=None):
     pf.add_argument("--open", action="store_true")
     pf.add_argument("--workers", type=int, default=8)
     pf.set_defaults(fn=cmd_profitable)
+
+    st = sub.add_parser("study", help="what do consistently profitable bots do? (select wk 1, confirm wk 2, profile wk 3)")
+    st.add_argument("--end", type=int, required=True, help="end of week 3 (unix time)")
+    st.add_argument("--min-windows", type=int, default=100)
+    st.add_argument("--boot", type=int, default=1000)
+    st.add_argument("--limit", type=int, default=None, help="smoke test: only the N most active wallets")
+    st.add_argument("--out", type=Path, default=None)
+    st.add_argument("--open", action="store_true")
+    st.add_argument("--workers", type=int, default=8)
+    st.set_defaults(fn=cmd_study)
 
     ui = sub.add_parser("ui", help="launch the web app")
     ui.set_defaults(fn=cmd_ui)
