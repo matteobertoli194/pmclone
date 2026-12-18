@@ -207,7 +207,7 @@ class _BuyEverySlot:
 
 def test_simulation_caps_total_buys_per_window():
     ds = pd.DataFrame({"window_ts": T0, "t": [T0 + 5 * k for k in range(5)], "up_px": 0.5, "winner": "Up"})
-    sim, log = clone.simulate(_BuyEverySlot(), ds, slippage=0.0)
+    sim, log = clone.simulate(_BuyEverySlot(), ds, slippage=0.0, exec_price="last")
     assert log["usdc"].tolist() == pytest.approx([10.0, 10.0, 5.0])   # 25$ cap, then no more buys
     assert sim["clone_volume"].iat[0] == pytest.approx(25.0)
 
@@ -482,3 +482,36 @@ def test_bet_split_attributes_pnl_to_typical_and_large_windows():
     assert s["bet_threshold_usdc"] == 10.0 and s["large_windows"] == 3   # above the 95th percentile
     assert s["all_typical_pnl"] + s["all_large_pnl"] == pytest.approx(pnl.sum())
     assert s["w2_typical_pnl"] == 0 and s["profit_source"] == "large bets"
+
+
+# ------------------------------------------------------------------ tape-checked execution
+
+def test_exec_prices_are_never_model_features():
+    exec_cols = set(clone.EXEC_COLS.values())
+    assert not exec_cols & set(clone.X_COLS)
+    assert all(not exec_cols & set(cols) for cols in clone.VARIANTS.values())
+
+
+def test_build_dataset_exec_price_is_the_slot_vwap_of_real_takers():
+    tape = pd.DataFrame({"ts": [T0 + 11, T0 + 13, T0 + 13, T0 + 20],
+                         "outcome": ["Up", "Up", "Down", "Up"], "side": ["BUY"] * 4,
+                         "price": [0.50, 0.60, 0.45, 0.90], "size": [10.0, 30.0, 5.0, 1.0]})
+    tr = trades([(T0 + 12, "BUY", "Up", 0.55, 10, True)])
+    tr["d_up"], tr["d_down"] = tr["size"], 0.0
+    ds = clone.build_dataset(tr, market(), {T0: tape}, flat_btc(), step=5, pre=0).set_index("t")
+    assert ds.loc[T0 + 10, "exec_BUY_Up"] == pytest.approx((0.5 * 10 + 0.6 * 30) / 40)   # slot [10, 15)
+    assert ds.loc[T0 + 10, "exec_BUY_Down"] == pytest.approx(0.45)
+    assert ds.loc[T0 + 20, "exec_BUY_Up"] == pytest.approx(0.90)                       # next slot only
+    assert np.isnan(ds.loc[T0 + 5, "exec_BUY_Up"]) and np.isnan(ds.loc[T0 + 10, "exec_SELL_Up"])
+
+
+def test_tape_execution_pays_the_real_price_and_skips_empty_slots():
+    ds = pd.DataFrame({"window_ts": T0, "t": [T0, T0 + 5, T0 + 10], "up_px": 0.5, "winner": "Up",
+                       "exec_BUY_Up": [0.62, np.nan, 0.70], "exec_BUY_Down": np.nan,
+                       "exec_SELL_Up": np.nan, "exec_SELL_Down": np.nan})
+    pol = _BuyEverySlot()
+    pol.buy_cap = None
+    sim, log = clone.simulate(pol, ds)
+    assert log["price"].tolist() == pytest.approx([0.62, 0.70])      # no fill in the empty slot
+    with pytest.raises(ValueError):
+        clone.simulate(pol, ds.drop(columns=["exec_BUY_Up"]))

@@ -7,7 +7,14 @@ Give it a username or a wallet address. pmclone rebuilds every trade the wallet 
 model on windows it has never seen. Each result comes with a confidence interval and a comparison against simple
 baselines, so you can tell what the clone actually learned from what is luck.
 
-![Clone vs real wallet on unseen windows](docs/test_pnl.png)
+![Cloning 30 Polymarket bots: fidelity vs a naive rule](docs/batch_fidelity.png)
+
+**Headline results** (details below):
+- A clone can copy *when* a taker bot trades: it beats a naive rule in 26 of 30 bots, median fidelity 0.48.
+- It does not copy *the bot's profit*. Priced at what real takers paid, 10 of 30 clones lose money significantly and
+  only 1 makes money significantly.
+- Even bots selected for being profitable two weeks in a row could not be cloned profitably: 0 of 5 clones made money
+  in the following, unseen week.
 
 ## Why it's interesting
 
@@ -21,30 +28,14 @@ baselines, so you can tell what the clone actually learned from what is luck.
   - Bootstrap confidence intervals on every metric.
   - An automatic verdict that says when a result is indistinguishable from luck.
 
-## Example result
+## One bot up close
 
-A taker bot, 7 days, evaluated on its 606 most recent windows. The model never saw these windows:
+A taker bot that wins **86% of its windows yet has no measurable edge**: it buys the favourite at ~0.91, and one loss
+wipes out about ten wins. Win rate is not profit; every PnL in this project comes with a confidence interval.
 
-| | Clone | Readable rules | Naive baseline |
-|---|---|---|---|
-| **Timing given the bot's real history** (action F1, ±5 s) | **50%** [45–54] | 35% [29–40] | 16% [12–19] |
-| Wallet actions reproduced | 47% | 24% | 18% |
-| Same net direction | 100% | 100% | 94% |
-| Volume vs the real wallet | 94% | 67% | 168% |
-| PnL (USDC) | +3.67 [−3.58, +9.66] | −1.99 | −10.97 |
-
-This single-bot example predates the closed-loop metric: its F1 feeds the policy the bot's real position at every
-step, which flatters busy bots (see [Cloning 30 bots](#cloning-30-bots)). The real wallet made +0.88 [−5.77, +7.46] on the same windows. This bot bets about 1$ every time, so conditional
-sizing changes little here: the median-size clone made +3.02 with 85% of the wallet's volume.
-
-What we learned:
-- Given the bot's history, the clone times half of its actions correctly, always in the right direction. That is 3× more faithful than the naive rule.
-- This bot wins **86% of its windows yet has no measurable edge**. It buys the favourite at ~0.91, and one loss wipes out about ten wins.
-- **Makers are much harder to clone**: see [below](#maker-cloning-what-we-tried-and-why-it-fails).
+**Makers are much harder to clone**: see [below](#maker-cloning-what-we-tried-and-why-it-fails).
 
 ## Cloning 30 bots
-
-![Cloning 30 Polymarket bots: fidelity vs a naive rule](docs/batch_fidelity.png)
 
 `pmclone batch --days 7 --top 30` on 10–17 Dec 2026: out of 58 eligible taker wallets (≥ 100 actions, ≥ 50% taker
 fills), the 30 most consistent were cloned and tested on their last 606 windows. No wallet was dropped. Wallets are
@@ -54,28 +45,75 @@ anonymised as T01–T30.
 as a match when within ±1 decision slot (5 s). The clone trades *on its own*: its own position, its own history.
 A clone with high fidelity buys and sells at the right moments; that says nothing about whether it makes money.
 
-| | Median fidelity (IQR) | Beats the naive rule* | Worse than it* | Clone too passive | Clone PnL compatible with the bot's |
-|---|---|---|---|---|---|
-| Open-loop F1 (fed the bot's real history) | 0.52 (0.45–0.59) | 28 / 30 | 0 | 11 | 24 / 30 |
-| Closed-loop F1, all features | 0.34 (0.18–0.49) | 23 / 30 | 6 | 11 | 24 / 30 |
-| + feature set chosen per bot | 0.49 (0.37–0.53) | 26 / 30 | 3 | 3 | 22 / 30 |
-| + sizing on the same features, buys capped | **0.48** (0.36–0.53) | **26 / 30** | 3 | 3 | 22 / 30 |
+| | Median fidelity (IQR) | Beats the naive rule* | Worse than it* | Clone too passive |
+|---|---|---|---|---|
+| Open-loop F1 (fed the bot's real history) | 0.52 (0.45–0.59) | 28 / 30 | 0 | 11 |
+| Closed-loop F1, all features | 0.34 (0.18–0.49) | 23 / 30 | 6 | 11 |
+| + feature set chosen per bot | 0.49 (0.37–0.53) | 26 / 30 | 3 | 3 |
+| + sizing on the same features, buys capped | 0.48 (0.36–0.53) | 26 / 30 | 3 | 3 |
+| + tape-checked fill prices (current) | **0.48** (0.36–0.54) | **26 / 30** | 3 | 3 |
 
 \* Significant at 95% (paired bootstrap over windows). Naive rule: once per window, at the bot's usual time, buy the favourite.
+
+**Profit, on the same 606 test windows.** An earlier version priced the clone's trades at the last traded price + 1
+cent. The clone tends to trade exactly when that price is stale (BTC has already moved), so that assumption handed it
+a free edge. Clones now pay what real takers paid for the same action in the same 5-second slot, or don't trade:
+
+| | Last price + 1¢ (old, optimistic) | Tape-checked (current) |
+|---|---|---|
+| Clones with significantly positive PnL | 10 / 30 | **1 / 30** |
+| Clones with significantly negative PnL | 3 / 30 | **10 / 30** |
+| Total clone PnL, all 30 (bots: +12,610$) | +14,097$ | **−41,626$** |
+| Clone PnL statistically compatible with the bot's | 22 / 30 | 21 / 30 |
+
+"Compatible" mostly reflects wide intervals, not a good copy. The one profitable clone (T16) copies a bot that trades
+once per window, which the naive rule copies almost as well.
 
 What we learned:
 - **Scoring open-loop flattered the busy bots.** Fed the bot's real position and action count, a clone learns
   "keep going once you've started" and scores up to 0.95. Trading on its own, the same clone never places a first
   trade: five clones scored 0.00–0.02.
 - **Fewer features fixed most of it.** For each bot the feature set is chosen on the last 20% of the *training*
-  windows (closed-loop F1, test set untouched): market only for 20 bots, market + position for 3, all features for 7.
+  windows (closed-loop F1, test set untouched): market only for 19 bots, market + position for 4, all features for 7.
   Three of those five dead clones went to 0.51–0.83; the other two (T09, T11) still never start trading.
-- **Timing is not edge.** Clone PnL is compatible with the bot's in 22 of 30, but often by wide intervals, and some
-  well-timed clones of busy bots lose thousands where the bot made money. Sizing on the same features and capping
-  buys per window at the bot's 95th percentile brought volume closer (median 94% of the bot's, from 115%) but did not
-  change PnL compatibility. Only 4 of the 30 bots made a profit distinguishable from luck on the test windows.
+- **Timing is not edge.** Well-timed clones still lose money: the bot's edge is in prices and execution the public
+  data cannot show (whether it got a good fill, or skipped a trade when the price had moved). Sizing on the same
+  features and capping buys per window at the bot's 95th percentile brought volume close to the bot's (median 93%)
+  but did not fix PnL. Only 4 of the 30 bots made a profit distinguishable from luck on the test windows.
 - **Regular bots are easier to clone.** The only characteristic that predicts fidelity after Holm correction for 11
   tests is how regular the bot's entry time is (Spearman ρ −0.60, p 0.006). Activity, price and size do not.
+
+## Can we clone a profitable bot?
+
+`pmclone profitable --end <time>`: three consecutive, never-before-used weeks (19 Nov → 10 Dec 2026), each used once.
+
+| Step | Wallets |
+|---|---|
+| Week 1: most active taker wallets screened | 240 |
+| Eligible (≥ 50% taker fills, ≥ 100 actions) | 198 |
+| Week 1 PnL significantly positive (95% bootstrap CI above 0) | 9 |
+| Still significantly positive in week 2 | **5** |
+| Week 3 (unseen): bot still significantly positive | 2 |
+| Week 3: clone (trained on week 2) significantly positive | **0** |
+
+About 5 of the 9 week-1 winners are what luck alone would produce among 198 bots, and only 2 of the 5 confirmed
+bots stayed significantly profitable in week 3.
+
+| Week 3 | Bot PnL [95% CI] | Clone PnL [95% CI] | Closed-loop F1 | Clone volume vs bot |
+|---|---|---|---|---|
+| P001 | −799 [−1,337, −275] | 0 (never trades) | 0.00 | 0% |
+| P004 | +1,820 [−2,162, +6,320] | −9,218 [−15,146, −2,562] | 0.81 | 110% |
+| P006 | −538 [−1,993, +849] | 0 (never trades) | 0.00 | 0% |
+| P010 | +612 [+248, +1,010] | +150 [−449, +708] | 0.50 | 146% |
+| P147 | +3,443 [+520, +6,651] | −9,263 [−15,354, −3,289] | 0.67 | 85% |
+
+With the old last-price fills, P004's and P010's clones looked significantly profitable (+25,778$ and +6,004$). That
+was the pricing artefact described above.
+
+**Where the bots' profit comes from.** Splitting each bot's 21 days into windows with typical bets (total buys at or
+below its 95th percentile) and large bets: all five made their money on typical bets (e.g. +24,900$ [+18,026,
++32,261] for P004), and all five *lost* money on their large bets, significantly so (e.g. −4,400$ [−6,303, −2,530]).
+The large bets carry 13–27% of each bot's volume.
 
 ## Quick start
 
@@ -87,6 +125,7 @@ pmclone ui                           # web app
 pmclone analyze <username> --days 7  # one trader → HTML report in reports/
 pmclone scan --days 3                # find and rank BTC 5m traders
 pmclone batch --days 7 --top 30      # clone the top 30 takers, compare fidelity across them
+pmclone profitable --end <unix time> # select profitable takers, confirm, clone, test on a new week
 ```
 
 `analyze` accepts a username, a `polymarket.com/@name` URL or a `0x…` address. The first run on a new period
@@ -137,7 +176,7 @@ cancelled orders that never appear on-chain. Cloning makers properly needs a rec
    - last Polymarket price and recent volume;
    - `fair_up`: the probability that Up wins under a random walk. It accounts for the fact that markets resolve on a **60-second Chainlink TWAP**, so part of the final average is already known in the last minute. The Binance proxy agrees with the official outcome in ~98% of windows.
 3. **Cloning**
-   - *Taker mode* ([clone.py](pmclone/clone.py)): a gradient-boosting policy picks `wait / buy / sell × Up / Down` every 5 s. Its feature set (market only; + own position; + own action count) is chosen per wallet by closed-loop F1 on the last 20% of training windows. Its activity threshold is calibrated on out-of-fold predictions. **Size is conditional**: a second model regresses log(USDC per action) on the same features plus the chosen action, with Duan's smearing correction (so large bets aren't shrunk to the median) and clipping to the sizes seen in training. It falls back to the median below 30 actions, and total buys per window are capped at the wallet's 95th percentile from training. A depth-4 tree gives human-readable rules.
+   - *Taker mode* ([clone.py](pmclone/clone.py)): the clone's fills are **tape-checked**: it pays the size-weighted price real takers paid for the same action in the same 5 s slot (plus the fee), and does not fill if nobody traded that way. These prices are used only for execution, never as features. A gradient-boosting policy picks `wait / buy / sell × Up / Down` every 5 s. Its feature set (market only; + own position; + own action count) is chosen per wallet by closed-loop F1 on the last 20% of training windows. Its activity threshold is calibrated on out-of-fold predictions. **Size is conditional**: a second model regresses log(USDC per action) on the same features plus the chosen action, with Duan's smearing correction (so large bets aren't shrunk to the median) and clipping to the sizes seen in training. It falls back to the median below 30 actions, and total buys per window are capped at the wallet's 95th percentile from training. A depth-4 tree gives human-readable rules.
    - *Maker mode* ([maker.py](pmclone/maker.py)):
      - A price model learns the bid per side.
      - A quoting model learns *when* the wallet quotes, from **negative examples inferred from the tape**. Only slots where a taker traded strictly through the wallet's typical bid are labelled: the wallet got filled → quoting, no fill → not quoting. The reference bid is predicted out-of-fold, and features use only data strictly before each slot.
@@ -159,17 +198,18 @@ pmclone/
   maker.py       maker quoting policy and tape-replay fills
   scan.py        wallet discovery and ranking
   batch.py       clone many takers, cross-wallet fidelity statistics (anonymised)
+  profitable.py  select / confirm / clone profitable takers over three weeks
   pipeline.py    end-to-end analysis used by CLI and app
   report.py      charts and HTML report
   app.py         Streamlit web app
-  cli.py         `pmclone analyze | scan | batch | ui`
+  cli.py         `pmclone analyze | scan | batch | profitable | ui`
 tests/           offline unit tests (pytest)
 ```
 
 ## Limitations
 
 - Only executed fills are public. Cancelled orders and unfilled quotes are invisible, so makers can be cloned only partially.
-- There is no historical order book. The "market price" is the last fill, and slippage and queue position are modelled, not observed.
+- There is no historical order book. Taker clones pay what other takers paid in the same 5 s slot, which approximates but does not observe the price that was available; maker queue position is modelled, not observed.
 - BTC comes from Binance as a proxy for the Chainlink TWAP used for resolution.
 - PnL excludes maker/taker rebates.
 

@@ -76,7 +76,8 @@ def analyze(wallet: str, days: float = 3, end: int | None = None, step: int = 5,
             boot: int = 1000, workers: int = 8, pair_cap: float = 0.97, passive_windows: float = 0.5,
             passive_volume: float = 0.25, maker_ref: str = "model", ref_quantile: float = 0.75,
             log: Callable[[str], None] = print, ctx: Context | None = None,
-            trades: pd.DataFrame | None = None, name: str | None = None, cut_ts: int | None = None) -> Result:
+            trades: pd.DataFrame | None = None, name: str | None = None, cut_ts: int | None = None,
+            exec_price: str = "tape") -> Result:
     """Full analysis of one wallet. `ctx` (shared market data) and `trades` (the wallet's
     raw fills) can be passed in to avoid re-loading them, e.g. in batch mode.
     `cut_ts`: explicit train/test boundary (test = windows starting at or after it); overrides `test_frac`."""
@@ -154,7 +155,8 @@ def analyze(wallet: str, days: float = 3, end: int | None = None, step: int = 5,
         res.notes += tr.notes
         frames = {}
         for pname, pol in tr.policies.items():
-            res.sims[pname], res.sim_logs[pname] = clone.simulate(pol, test, fill=fill, slippage=slippage)
+            res.sims[pname], res.sim_logs[pname] = clone.simulate(pol, test, fill=fill, slippage=slippage,
+                                                                  exec_price=exec_price)
             frames[pname] = clone.window_frame(pol, test, res.sims[pname], win, res.sim_logs[pname])
         res.policy = tr
         res.eval = clone.compare(frames, n_boot=boot, passive_windows=passive_windows, passive_volume=passive_volume)

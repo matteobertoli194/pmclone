@@ -308,6 +308,6 @@ pre{{background:#f6f7f9;padding:12px;overflow:auto;font-size:12px}} .grid{{displ
 <h2>3 · Cloned strategy</h2>{_clone_html(res)}
 <h2>Limitations</h2>
 <div class="note">Only executed fills are public: cancelled orders and unfilled quotes are invisible. There is no
-historical order book, so the market price is the last fill and slippage/queue position are estimated. PnL excludes
+historical order book: taker clones pay what other takers paid in the same 5 s slot, and maker queue position is estimated. PnL excludes
 maker/taker rebates. BTC comes from Binance as a proxy for the Chainlink TWAP used for resolution. Not financial advice.</div>
 </body></html>"""

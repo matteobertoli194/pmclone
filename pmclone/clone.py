@@ -32,6 +32,10 @@ VAL_FRAC = 0.2       # last 20% of training windows (chronological) used to choo
 MIN_VAL_WINDOWS = 20
 ACTIONS = ["BUY_Up", "BUY_Down", "SELL_Up", "SELL_Down"]
 NONE = "NONE"
+# Execution prices: size-weighted price paid by real takers doing the same action in [t, t+step).
+# They look inside the slot, so they are NEVER model features (not in X_COLS or any variant):
+# the simulator uses them only to price the clone's own fills.
+EXEC_COLS = {a: f"exec_{a}" for a in ACTIONS}
 
 
 def build_dataset(trades: pd.DataFrame, markets: dict[int, Market], tapes: dict, btc: BtcSeries,
@@ -70,6 +74,20 @@ def build_dataset(trades: pd.DataFrame, markets: dict[int, Market], tapes: dict,
                     label_usdc[k] = s.max()
         f["pos_up"], f["pos_down"], f["n_actions"], f["spent"] = pos_up, pos_down, n_act, spent
         f["label"], f["label_usdc"] = label, label_usdc
+        for a, col in EXEC_COLS.items():
+            f[col] = np.nan
+        tape = tapes.get(w)
+        if tape is not None and len(tape):
+            tp = tape[(tape["ts"] >= times[0]) & (tape["ts"] < times[-1] + step)]
+            if len(tp):
+                k = ((tp["ts"].to_numpy() - times[0]) // step).astype(int)
+                act = (tp["side"] + "_" + tp["outcome"]).to_numpy()
+                g = pd.DataFrame({"k": k, "a": act, "pv": tp["price"].to_numpy() * tp["size"].to_numpy(),
+                                  "v": tp["size"].to_numpy()}).groupby(["k", "a"])[["pv", "v"]].sum()
+                vwap = (g["pv"] / g["v"]).unstack("a")
+                for a, col in EXEC_COLS.items():
+                    if a in vwap:
+                        f[col] = vwap[a].reindex(range(len(times))).to_numpy()
         f["winner"] = m.winner
         rows.append(f)
     return pd.concat(rows, ignore_index=True)
@@ -342,10 +360,14 @@ def train(ds: pd.DataFrame, step: int = 5, min_actions: int = 30, select: bool =
 
 
 def simulate(policy, ds: pd.DataFrame, fill: str = "taker", slippage: float = 0.01,
-             fee_rate: float = 0.05) -> tuple[pd.DataFrame, pd.DataFrame]:
+             fee_rate: float = 0.05, exec_price: str = "tape") -> tuple[pd.DataFrame, pd.DataFrame]:
     """Run the clone on the windows in `ds`, using its OWN position as state.
 
-    fill="taker": pays last price + slippage and the taker fee.
+    fill="taker", exec_price="tape" (default): the clone pays what real takers paid for the same
+                  action (side and outcome) in the same 5 s slot, plus the taker fee. If nobody
+                  traded that way in the slot, the order does not fill.
+    fill="taker", exec_price="last": pays last traded price + slippage (optimistic: when the
+                  last price is stale the clone trades at a price that is no longer there).
     fill="maker": assumes a resting order fills at the last traded price, no fee
                   (optimistic: queue position and adverse selection are ignored).
     """
@@ -358,6 +380,9 @@ def simulate(policy, ds: pd.DataFrame, fill: str = "taker", slippage: float = 0.
     cap = getattr(policy, "buy_cap", None)
     log = []
     slip = slippage if fill == "taker" else 0.0
+    tape_px = fill == "taker" and exec_price == "tape"
+    if tape_px and not set(EXEC_COLS.values()) <= set(ds.columns):
+        raise ValueError("exec_price='tape' needs the exec_* columns from build_dataset")
     for k, step_rows in ds.groupby("k", sort=True):
         idx = step_rows["window_ts"].map(wi).to_numpy()
         X = step_rows.copy()
@@ -374,8 +399,14 @@ def simulate(policy, ds: pd.DataFrame, fill: str = "taker", slippage: float = 0.
             if np.isnan(up):
                 continue
             side, outcome = a.split("_")
-            mkt = up if outcome == "Up" else 1 - up
-            px = float(np.clip(mkt + (slip if side == "BUY" else -slip), 0.01, 0.99))
+            if tape_px:
+                px = X[EXEC_COLS[a]].iat[row_i]
+                if np.isnan(px):
+                    continue            # nobody traded this way in the slot: no fill
+                px = float(np.clip(px, 0.01, 0.99))
+            else:
+                mkt = up if outcome == "Up" else 1 - up
+                px = float(np.clip(mkt + (slip if side == "BUY" else -slip), 0.01, 0.99))
             usdc = size_vec[row_i]
             if side == "BUY" and cap is not None:
                 usdc = min(usdc, cap - bought[i])

@@ -42,7 +42,7 @@ def cmd_analyze(a):
 
     try:
         res = analyze(a.wallet, days=a.days, end=a.end, step=a.step, mode=a.mode, fill=a.fill,
-                      slippage=a.slippage, queue=a.queue, test_frac=a.test_frac, boot=a.boot,
+                      slippage=a.slippage, exec_price=a.exec_price, queue=a.queue, test_frac=a.test_frac, boot=a.boot,
                       workers=a.workers, pair_cap=a.pair_cap, passive_windows=a.passive_windows,
                       passive_volume=a.passive_volume, maker_ref=a.maker_ref, ref_quantile=a.ref_quantile, log=log)
     except ValueError as e:
@@ -125,7 +125,10 @@ def main(argv=None):
     an.add_argument("--mode", choices=["auto", "taker", "maker"], default="auto",
                     help="clone type (auto: maker if most fills are maker)")
     an.add_argument("--fill", choices=["auto", "taker", "maker"], default="auto", help="taker-mode execution")
-    an.add_argument("--slippage", type=float, default=0.01, help="taker slippage (default 0.01)")
+    an.add_argument("--exec", dest="exec_price", choices=["tape", "last"], default="tape",
+                    help="taker fill price: tape = what real takers paid in the same 5 s slot (default), "
+                         "last = last trade + slippage (optimistic)")
+    an.add_argument("--slippage", type=float, default=0.01, help="taker slippage with --exec last (default 0.01)")
     an.add_argument("--queue", choices=["back", "touch"], default="back",
                     help="maker fills: back = only trades through the bid, touch = at the bid too")
     an.add_argument("--pair-cap", type=float, default=0.97,
