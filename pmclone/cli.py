@@ -93,6 +93,16 @@ def cmd_batch(a):
     return 0
 
 
+def cmd_profitable(a):
+    from .profitable import run
+
+    out = run(end=a.end, pool=a.pool, min_actions=a.min_actions, boot=a.boot, workers=a.workers, out=a.out, log=log)
+    print(json.dumps(json.loads((out / "summary.json").read_text())["funnel"], indent=2))
+    if a.open:
+        subprocess.run(["open", str(out / "report.html")], check=False)
+    return 0
+
+
 def cmd_ui(a):
     app = Path(__file__).with_name("app.py")
     return subprocess.call([sys.executable, "-m", "streamlit", "run", str(app), "--server.headless", "false"])
@@ -101,7 +111,7 @@ def cmd_ui(a):
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     # backwards compatible: `pmclone 0x...` == `pmclone analyze 0x...`
-    if argv and argv[0] not in {"analyze", "scan", "batch", "ui", "-h", "--help"}:
+    if argv and argv[0] not in {"analyze", "scan", "batch", "profitable", "ui", "-h", "--help"}:
         argv = ["analyze"] + argv
 
     ap = argparse.ArgumentParser(prog="pmclone", description="Analyse and clone Polymarket BTC 5-minute traders.")
@@ -156,6 +166,17 @@ def main(argv=None):
     bt.add_argument("--open", action="store_true")
     bt.add_argument("--workers", type=int, default=8)
     bt.set_defaults(fn=cmd_batch)
+
+    pf = sub.add_parser("profitable", help="select significantly profitable takers in week 1, confirm in week 2, "
+                                           "clone on week 2 and test on week 3")
+    pf.add_argument("--end", type=int, required=True, help="end of week 3 (unix time); weeks 1-3 are the 21 days before")
+    pf.add_argument("--pool", type=int, default=240, help="most active taker wallets screened in week 1")
+    pf.add_argument("--min-actions", type=int, default=100)
+    pf.add_argument("--boot", type=int, default=1000)
+    pf.add_argument("--out", type=Path, default=None)
+    pf.add_argument("--open", action="store_true")
+    pf.add_argument("--workers", type=int, default=8)
+    pf.set_defaults(fn=cmd_profitable)
 
     ui = sub.add_parser("ui", help="launch the web app")
     ui.set_defaults(fn=cmd_ui)

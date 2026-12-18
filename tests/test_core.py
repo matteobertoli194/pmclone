@@ -450,3 +450,35 @@ def test_distribution_counts_with_a_failed_row():
     assert d["pnl_compatible_n"] == 1 and d["beats_baseline_n"] == 1 and d["passive_n"] == 1
     assert d["beats_baseline_share_of_all"] == pytest.approx(1 / 3)
     assert d["beats_baseline_open_n"] == 2 and d["f1_open_median"] == pytest.approx(0.85)
+
+
+# ------------------------------------------------------------------ profitable-bot experiment
+
+def test_weeks_are_contiguous_disjoint_and_end_before_the_given_time():
+    from pmclone.profitable import WEEK, week_bounds
+    end = T0 + 30 * WEEK
+    wk = week_bounds(end)
+    assert wk[2][1] + 300 == end                                   # last window ends exactly at `end`
+    assert all(wk[i][1] + 300 == wk[i + 1][0] for i in range(2))  # no gap, no overlap
+    assert all(b - a + 300 == WEEK for a, b in wk)
+
+
+def test_pnl_ci_significance():
+    from pmclone.profitable import pnl_ci
+    pnl, lo, hi = pnl_ci(np.full(200, 1.0) + np.random.default_rng(0).normal(0, 0.1, 200))
+    assert lo > 0 and lo < pnl < hi
+    _, lo, hi = pnl_ci(np.random.default_rng(1).normal(0, 1, 200))
+    assert lo < 0 < hi
+
+
+def test_bet_split_attributes_pnl_to_typical_and_large_windows():
+    from pmclone.profitable import WEEK, bet_split, week_bounds
+    wk = week_bounds(T0 + 30 * WEEK)
+    idx = [wk[0][0] + 300 * k for k in range(100)]                 # all in week 1
+    buys = np.r_[np.full(97, 10.0), [500.0, 600.0, 700.0]]
+    pnl = np.r_[np.full(97, -1.0), [100.0, 100.0, 100.0]]
+    w = pd.DataFrame({"buy_usdc": buys, "pnl": pnl}, index=idx)
+    s = bet_split(w, wk)
+    assert s["bet_threshold_usdc"] == 10.0 and s["large_windows"] == 3   # above the 95th percentile
+    assert s["all_typical_pnl"] + s["all_large_pnl"] == pytest.approx(pnl.sum())
+    assert s["w2_typical_pnl"] == 0 and s["profit_source"] == "large bets"

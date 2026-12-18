@@ -76,9 +76,10 @@ def analyze(wallet: str, days: float = 3, end: int | None = None, step: int = 5,
             boot: int = 1000, workers: int = 8, pair_cap: float = 0.97, passive_windows: float = 0.5,
             passive_volume: float = 0.25, maker_ref: str = "model", ref_quantile: float = 0.75,
             log: Callable[[str], None] = print, ctx: Context | None = None,
-            trades: pd.DataFrame | None = None, name: str | None = None) -> Result:
+            trades: pd.DataFrame | None = None, name: str | None = None, cut_ts: int | None = None) -> Result:
     """Full analysis of one wallet. `ctx` (shared market data) and `trades` (the wallet's
-    raw fills) can be passed in to avoid re-loading them, e.g. in batch mode."""
+    raw fills) can be passed in to avoid re-loading them, e.g. in batch mode.
+    `cut_ts`: explicit train/test boundary (test = windows starting at or after it); overrides `test_frac`."""
     if ctx is not None:
         start, end = ctx.start, ctx.end
         user = wallet.lower()
@@ -116,7 +117,7 @@ def analyze(wallet: str, days: float = 3, end: int | None = None, step: int = 5,
 
     ds = clone.build_dataset(trades, markets, tapes, btc, step=step)
     wins = sorted(ds["window_ts"].unique())
-    cut = wins[int(len(wins) * (1 - test_frac))]
+    cut = cut_ts if cut_ts is not None else wins[int(len(wins) * (1 - test_frac))]
     train, test = ds[ds.window_ts < cut], ds[ds.window_ts >= cut]
     log(f"training on {train.window_ts.nunique()} windows, testing on {test.window_ts.nunique()} unseen ones ({mode} mode)")
 

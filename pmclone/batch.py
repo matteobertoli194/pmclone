@@ -94,8 +94,9 @@ def style_label(c: dict) -> str:
 
 def find_takers(ctx: Context, top: int = 30, min_actions: int = 100, min_taker_frac: float = 0.5,
                 sample_every: int = 6, pool_step: int = 60, max_pool: int = 360, workers: int = 8,
-                log: Callable[[str], None] = print) -> tuple[list[dict], dict]:
-    """Screen the most active taker wallets until `top` eligible ones are found (or the pool runs out)."""
+                log: Callable[[str], None] = print, screened_out: list | None = None) -> tuple[list[dict], dict]:
+    """Screen the most active taker wallets until `top` eligible ones are found (or the pool runs out).
+    `screened_out`: if given, every screened wallet is appended as {wallet, char, reason} (nothing is dropped)."""
     windows = [w for w in range(ctx.start, ctx.end + 1, WINDOW) if w in ctx.markets]
     sample = [ctx.markets[w] for w in windows[::sample_every]]
     log(f"collecting taker-side participants from {len(sample)} sampled windows")
@@ -132,6 +133,11 @@ def find_takers(ctx: Context, top: int = 30, min_actions: int = 100, min_taker_f
         while screened < min(len(ranked), max_pool):
             batch = ranked[screened:screened + pool_step]
             for u, c, tr in ex.map(screen, batch):
+                if screened_out is not None:
+                    reason = ("eligible" if tr is not None else "no fills or screening error" if c is None
+                              else f"taker share < {min_taker_frac:.0%}" if c["taker_frac"] < min_taker_frac
+                              else f"< {min_actions} actions")
+                    screened_out.append({"wallet": u, "char": c, "reason": reason, "seen_in_sample": seen[u]})
                 if tr is not None:
                     eligible.append({"wallet": u, "char": c, "trades": tr, "seen_in_sample": seen[u]})
             screened += len(batch)
