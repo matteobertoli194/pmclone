@@ -331,7 +331,7 @@ pmclone study --end <unix time>      # who is consistently profitable, and what 
 pmclone baserate --start <t> --end <t> # how often a side trading at >= 0.99 in the last 30 s loses
 pmclone crosscheck reports/study_<stamp> --end <unix time>  # vs Polymarket's /v2/user-pnl
 pmclone bundle reports/study_<stamp> reports/baserate_<stamp>  # rebuild the app's anonymised bundle
-pmclone fan reports/study_<stamp>    # docs/hero_fan.png: 500 sampled wallets vs the 5 survivors, risk-adjusted
+pmclone fan reports/study_<stamp>    # docs/hero_fan.png (+ _square): 500 sampled wallets vs the 5 survivors
 ```
 
 `analyze` accepts a username, a `polymarket.com/@name` URL or a `0x…` address. The first run on a new period

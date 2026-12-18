@@ -134,7 +134,9 @@ FOOTER = ("Data: Polymarket public Data API · Bitcoin 5-minute markets, 19 Nov 
 
 
 def chart(sample: pd.DataFrame, winners: dict, path: Path, start: int, footer: str = FOOTER,
-          title: str = "3,530 bots. 5 winners.") -> Path:
+          title: str = "3,530 bots. 5 winners.", height: float = 10.0) -> Path:
+    """Draw the fan. 8 in wide at 150 dpi (1200 px); height 10 in -> 1200x1500, 8 in -> the 1200x1200 square.
+    Margins are fixed in inches, so a shorter figure only shortens the plot."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -144,9 +146,11 @@ def chart(sample: pd.DataFrame, winners: dict, path: Path, start: int, footer: s
     plt.rcParams.update({"font.family": "sans-serif", "font.weight": "regular",
                          "font.sans-serif": [family, "Helvetica Neue", "Helvetica", "Arial", "DejaVu Sans"]})
     LIGHT, TITLE = "light", "semibold"            # axis labels + footer: Light; title: SemiBold
-    fig = plt.figure(figsize=(8, 10), dpi=150, facecolor="white")
-    top = 0.895 if title else 0.955                # title="" drops it and the plot takes the space
-    ax = fig.add_axes([0.115, 0.12, 0.835, top - 0.12])
+    H = height
+    fig = plt.figure(figsize=(8, H), dpi=150, facecolor="white")
+    top = 1 - (1.05 if title else 0.45) / H       # title="" drops it and the plot takes the space
+    bottom = 1.2 / H
+    ax = fig.add_axes([0.115, bottom, 0.835, top - bottom])
     x = np.arange(N_DAYS + 1)
 
     q = sample.quantile([0.05, 0.25, 0.75, 0.95]).to_numpy(float)
@@ -180,8 +184,8 @@ def chart(sample: pd.DataFrame, winners: dict, path: Path, start: int, footer: s
     ax.set_ylabel("Cumulative profit (risk-adjusted)", fontsize=12.5, color=INK2, labelpad=10, fontweight=LIGHT)
 
     if title:
-        fig.text(0.06, 0.945, title, fontsize=27, color=INK, va="top", fontweight=TITLE)
-    fig.text(0.06, 0.022, footer, fontsize=9.5, color=INK2, va="bottom", linespacing=1.4, fontweight=LIGHT)
+        fig.text(0.06, 1 - 0.55 / H, title, fontsize=27, color=INK, va="top", fontweight=TITLE)
+    fig.text(0.06, 0.22 / H, footer, fontsize=9.5, color=INK2, va="bottom", linespacing=1.4, fontweight=LIGHT)
     fig.savefig(path, dpi=150, facecolor="white")
     plt.close(fig)
     return path
@@ -189,6 +193,9 @@ def chart(sample: pd.DataFrame, winners: dict, path: Path, start: int, footer: s
 
 def run(report: Path, out: Path, n: int = 500, workers: int = 6, end: int = 1796936100,
         log: Callable[[str], None] = print) -> Path:
+    """Write `out` (1200x1500) and the square version next to it (<stem>_square.png, 1200x1200)."""
     sample, winners = curves(collect(report, n=n, workers=workers, end=end, log=log))
     (s1, _), _, _ = week_bounds(end)
+    square = chart(sample, winners, out.with_name(f"{out.stem}_square{out.suffix}"), s1, height=8.0)
+    log(f"square chart written: {square}")
     return chart(sample, winners, out, s1)
