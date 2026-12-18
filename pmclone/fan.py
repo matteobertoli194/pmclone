@@ -134,7 +134,7 @@ FOOTER = ("Data: Polymarket public Data API · Bitcoin 5-minute markets, 19 Nov 
 
 
 def chart(sample: pd.DataFrame, winners: dict, path: Path, start: int, footer: str = FOOTER,
-          title: str | None = None) -> Path:
+          title: str = "3,530 bots. 5 winners.") -> Path:
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -143,9 +143,9 @@ def chart(sample: pd.DataFrame, winners: dict, path: Path, start: int, footer: s
     family = _use_inter()
     plt.rcParams.update({"font.family": "sans-serif", "font.weight": "regular",
                          "font.sans-serif": [family, "Helvetica Neue", "Helvetica", "Arial", "DejaVu Sans"]})
-    LIGHT, TITLE = "light", "semibold"            # axis labels + footer: Light; a title, if any: SemiBold
+    LIGHT, TITLE = "light", "semibold"            # axis labels + footer: Light; title: SemiBold
     fig = plt.figure(figsize=(8, 10), dpi=150, facecolor="white")
-    top = 0.86 if title else 0.955                # no title by default: the plot takes the space
+    top = 0.895 if title else 0.955                # title="" drops it and the plot takes the space
     ax = fig.add_axes([0.115, 0.12, 0.835, top - 0.12])
     x = np.arange(N_DAYS + 1)
 
