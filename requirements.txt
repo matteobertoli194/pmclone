@@ -1,8 +1,8 @@
+# Runtime dependencies (also what Streamlit Community Cloud installs).
 requests>=2.31
 numpy>=1.26
 pandas>=2.1
 scipy>=1.11
 scikit-learn>=1.4
 matplotlib>=3.8
-streamlit>=1.40
-pytest>=8
+streamlit>=1.50

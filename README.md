@@ -7,6 +7,10 @@ each second, and each wallet's profit. It then asks three questions, each with c
 for testing thousands of wallets: who is *consistently* profitable, what do those wallets do, and can their
 behaviour be copied?
 
+**Polymarket Bot Analyzer**, the web app built on this study, analyses any trader in seconds: strategy type, PnL
+with a 95% interval and a verdict, where the profit comes from, and how the trader compares with the 3,530 study
+wallets. See [Web app](#web-app).
+
 ![Strategy map of the 13 consistently profitable wallets](docs/study_map.png)
 
 **Headline results** (19 Nov – 10 Dec 2026; 3,530 wallets tested, holding 78% of taker volume):
@@ -16,7 +20,7 @@ behaviour be copied?
   orders. 5 of the 6 wallets doing it stayed significantly profitable in the third, unseen week; their margin is
   0.1–1% of volume.
 - **That edge is real, not luck.** Across 11,021 markets over 6 weeks, a resting bid filled at 0.99 in the last 30 s
-  lost only **0.16%** of the time [0.10%, 0.26%]: **+0.85% per $** [+0.75%, +0.91%]. Takers paying 0.99 had no edge.
+  lost only **0.16%** of the time [0.10%, 0.26%]: **+0.84% per $** [+0.75%, +0.91%]. Takers paying 0.99 had no edge.
 - **Two-sided "market making" from the open did not hold up**: 0 of 7 such wallets were significantly profitable in
   week 3, and rebates, even the amounts Polymarket actually credited, do not change that.
 - **Our PnL matches Polymarket's own.** For accounts that trade only BTC 5m, our weekly PnL and the official
@@ -101,7 +105,7 @@ that side lost. One observation per market; 95% Clopper-Pearson intervals.
 
 | Bought at | Who bought | Markets | Losses | Loss rate | Break-even price | Return per $ |
 |---|---|---|---|---|---|---|
-| ≥ 0.99 | resting bid (maker) | 10,987 | 18 | **0.16%** [0.10, 0.26] | 0.9984 | **+0.85%** [+0.75, +0.91] |
+| ≥ 0.99 | resting bid (maker) | 10,987 | 18 | **0.16%** [0.10, 0.26] | 0.9984 | **+0.84%** [+0.75, +0.91] |
 | ≥ 0.99 | taker paying the ask | 2,358 | 26 | 1.10% [0.72, 1.61] | 0.9890 | −0.10% [−0.62, +0.28] |
 | ≥ 0.995 | anyone | 4,095 | 0 | 0% [0, 0.09] | ≥ 0.9991 | +0.41% to +0.50% |
 | ≥ 0.999 | anyone | 4,088 | 0 | 0% [0, 0.09] | ≥ 0.9991 | +0.01% to +0.10% |
@@ -114,7 +118,7 @@ per $** [+0.82%, +0.98%] on 2.6 M$; takers paying 0.99–0.995 earned +0.12% [�
   pays 0.99, it loses about 1 time in 90, which is roughly the price.
 - **Type A bots are not just lucky, but they are exposed.** At a 0.16% loss rate, a bot trading 155 windows a week
   (S05) expects a loss about once every 4 weeks, and one loss at 0.99 costs as much as ~100 wins. Their week-3 record
-  (no drawdown) is a good week, not the long-run picture; the long-run margin is ~0.85% per $, close to what they
+  (no drawdown) is a good week, not the long-run picture; the long-run margin is ~0.84% per $, close to what they
   earned.
 - **At 0.999 there is almost nothing left** (at most 0.1% per $), and at 0.995+ fills are rare.
 
@@ -291,13 +295,32 @@ The real wallet traded 351 of those windows with 10,065$ of volume and made +31 
 **Conclusion.** Public fills reveal *where* a maker quotes, but not *when*. Those decisions live in placed and
 cancelled orders that never appear on-chain. Cloning makers properly needs a recorded live order book.
 
+## Web app
+
+`streamlit run streamlit_app.py` (or `pmclone ui`) starts **Polymarket Bot Analyzer**:
+
+- **Analyse a trader**: username, profile URL or 0x address, last 3 or 7 days. It fetches only the trader's own fills,
+  splits/merges and markets, so it takes seconds to about a minute. It shows:
+  - a **strategy type**, from heuristic rules derived from the study: Type A with resting bids, Type A taking, Type B,
+    Taker, Other maker, or Occasional;
+  - a **verdict** from the 95% interval of PnL: profitable beyond luck, not distinguishable from luck, or losing;
+  - where the profit comes from (hedged vs directional, typical vs large bets, maker vs taker windows);
+  - **percentiles** against the 3,530 study wallets, and four charts.
+- **Market insights**: the funnel, the two strategy types, the base-rate table and the official-PnL cross-check.
+- **Advanced**: the cloning tools (several minutes per trader).
+
+The study numbers ship as a small anonymised bundle, [pmclone/assets/](pmclone/assets/) (37 KB, no wallet ids or
+addresses), rebuilt with `pmclone bundle <study report> <base-rate report>`. The app limits itself to 5 API
+requests per second and 2 analyses at a time, caches results for 15 minutes, and keeps its disk cache under 300 MB.
+It deploys as is on Streamlit Community Cloud (main file `streamlit_app.py`).
+
 ## Quick start
 
 ```bash
 git clone <this repo> && cd pmclone
 pip install -e .
 
-pmclone ui                           # web app
+pmclone ui                           # web app (= streamlit run streamlit_app.py)
 pmclone analyze <username> --days 7  # one trader → HTML report in reports/
 pmclone scan --days 3                # find and rank BTC 5m traders
 pmclone batch --days 7 --top 30      # clone the top 30 takers, compare fidelity across them
@@ -305,6 +328,7 @@ pmclone profitable --end <unix time> # select profitable takers, confirm, clone,
 pmclone study --end <unix time>      # who is consistently profitable, and what they do (3 weeks)
 pmclone baserate --start <t> --end <t> # how often a side trading at >= 0.99 in the last 30 s loses
 pmclone crosscheck reports/study_<stamp> --end <unix time>  # vs Polymarket's /v2/user-pnl
+pmclone bundle reports/study_<stamp> reports/baserate_<stamp>  # rebuild the app's anonymised bundle
 ```
 
 `analyze` accepts a username, a `polymarket.com/@name` URL or a `0x…` address. The first run on a new period
@@ -352,10 +376,12 @@ pmclone/
   study.py       who is consistently profitable, week-3 profiles, strategy types, rebates
   baserate.py    loss rate of near-certain sides in the last seconds
   official.py    cross-check against Polymarket's /v2/user-pnl; week-1 universe size and volume share
+  analyzer.py    fast trader analysis for the web app: type heuristics, verdict, percentiles
+  insights.py    builds and loads the anonymised study bundle (assets/)
   pipeline.py    end-to-end analysis used by CLI and app
   report.py      charts and HTML report
-  app.py         Streamlit web app
-  cli.py         `pmclone analyze | scan | batch | profitable | study | baserate | crosscheck | ui`
+  app.py         Polymarket Bot Analyzer (Streamlit; entry point streamlit_app.py)
+  cli.py         `pmclone analyze | scan | batch | profitable | study | baserate | crosscheck | bundle | ui`
 tests/           offline unit tests (pytest)
 ```
 

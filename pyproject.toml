@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pmclone"
-version = "0.2.0"
+version = "0.3.0"
 description = "Reverse-engineer and backtest the strategy of any Polymarket trader on BTC 5-minute Up/Down markets"
 readme = "README.md"
 license = "MIT"
@@ -17,7 +17,7 @@ dependencies = [
     "scipy>=1.11",
     "scikit-learn>=1.4",
     "matplotlib>=3.8",
-    "streamlit>=1.40",
+    "streamlit>=1.50",
 ]
 keywords = ["polymarket", "prediction-markets", "bitcoin", "backtesting", "machine-learning", "behavioral-cloning"]
 
@@ -29,6 +29,9 @@ pmclone = "pmclone.cli:main"
 
 [tool.setuptools]
 packages = ["pmclone"]
+
+[tool.setuptools.package-data]
+pmclone = ["assets/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

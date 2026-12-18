@@ -12,16 +12,74 @@ from typing import Any, Callable
 import requests
 
 ROOT = Path(__file__).resolve().parent.parent
-CACHE_DIR = Path(os.environ.get("PMCLONE_CACHE", ROOT / "data" / "cache"))
+
+
+def _cache_dir() -> Path:
+    """PMCLONE_CACHE, else data/cache in the repo, else a temp folder if the repo is read-only."""
+    if os.environ.get("PMCLONE_CACHE"):
+        return Path(os.environ["PMCLONE_CACHE"])
+    d = ROOT / "data" / "cache"
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        (d / ".w").touch()
+        return d
+    except OSError:
+        import tempfile
+        return Path(tempfile.gettempdir()) / "pmclone-cache"
+
+
+CACHE_DIR = _cache_dir()
 
 _local = threading.local()
+
+
+class RateLimit:
+    """At most `rps` requests per second across all threads (and all users of one app process)."""
+
+    def __init__(self, rps: float | None = None):
+        self.rps = rps
+        self._next = 0.0
+        self._lock = threading.Lock()
+
+    def wait(self) -> None:
+        if not self.rps:
+            return
+        with self._lock:
+            now = time.monotonic()
+            slot = max(now, self._next)
+            self._next = slot + 1.0 / self.rps
+        if slot > now:
+            time.sleep(slot - now)
+
+
+LIMIT = RateLimit(float(os.environ["PMCLONE_RPS"]) if os.environ.get("PMCLONE_RPS") else None)
+
+
+def set_rate_limit(rps: float | None) -> None:
+    LIMIT.rps = rps
+
+
+def prune_cache(max_mb: float) -> int:
+    """Delete the oldest cache files until the cache is under `max_mb`. Returns files removed."""
+    if not CACHE_DIR.exists():
+        return 0
+    files = sorted((f for f in CACHE_DIR.rglob("*.json")), key=lambda f: f.stat().st_mtime)
+    total = sum(f.stat().st_size for f in files)
+    removed = 0
+    for f in files:
+        if total <= max_mb * 1e6:
+            break
+        total -= f.stat().st_size
+        f.unlink(missing_ok=True)
+        removed += 1
+    return removed
 
 
 def _session() -> requests.Session:
     s = getattr(_local, "session", None)
     if s is None:
         s = requests.Session()
-        s.headers["User-Agent"] = "pmclone/0.1"
+        s.headers["User-Agent"] = "pmclone/0.3 (+https://github.com/matteobertoli194/pmclone)"
         _local.session = s
     return s
 
@@ -29,6 +87,7 @@ def _session() -> requests.Session:
 def get_json(url: str, params: dict | None = None, retries: int = 7) -> Any:
     last_err: Exception | None = None
     for attempt in range(retries):
+        LIMIT.wait()
         try:
             r = _session().get(url, params=params, timeout=30)
         except requests.RequestException as e:  # network hiccup

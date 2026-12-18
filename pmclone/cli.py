@@ -128,6 +128,14 @@ def cmd_crosscheck(a):
     return 0
 
 
+def cmd_bundle(a):
+    from .insights import build
+
+    info = build(a.study, a.baserate)
+    log(f"bundle written: {len(info['survivors'])} survivors, base rate over {info['baserate']['markets']:,} markets")
+    return 0
+
+
 def cmd_ui(a):
     app = Path(__file__).with_name("app.py")
     return subprocess.call([sys.executable, "-m", "streamlit", "run", str(app), "--server.headless", "false"])
@@ -136,7 +144,7 @@ def cmd_ui(a):
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     # backwards compatible: `pmclone 0x...` == `pmclone analyze 0x...`
-    if argv and argv[0] not in {"analyze", "scan", "batch", "profitable", "study", "baserate", "crosscheck", "ui", "-h", "--help"}:
+    if argv and argv[0] not in {"analyze", "scan", "batch", "profitable", "study", "baserate", "crosscheck", "bundle", "ui", "-h", "--help"}:
         argv = ["analyze"] + argv
 
     ap = argparse.ArgumentParser(prog="pmclone", description="Analyse and clone Polymarket BTC 5-minute traders.")
@@ -231,6 +239,11 @@ def main(argv=None):
     cc.add_argument("--min-windows", type=int, default=100)
     cc.add_argument("--workers", type=int, default=4)
     cc.set_defaults(fn=cmd_crosscheck)
+
+    bd = sub.add_parser("bundle", help="rebuild the anonymised study summary shipped with the web app")
+    bd.add_argument("study", type=Path, help="study report folder")
+    bd.add_argument("baserate", type=Path, help="base-rate report folder")
+    bd.set_defaults(fn=cmd_bundle)
 
     ui = sub.add_parser("ui", help="launch the web app")
     ui.set_defaults(fn=cmd_ui)

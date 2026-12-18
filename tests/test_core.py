@@ -1,4 +1,6 @@
 """Offline unit tests on synthetic data (no network)."""
+import os
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -606,3 +608,95 @@ def test_official_weekly_deltas_align_to_midnight_and_keep_nulls():
     assert d[0]["position_pnl"] == 5.0 and d[1]["position_pnl"] == 7.0
     assert np.isnan(d[0]["maker_rebate"]) and np.isnan(d[1]["maker_rebate"])   # null = not covered, never zero
     assert np.isnan(weekly_deltas(pts, [0, 999])[0]["position_pnl"])           # boundary without a point
+
+
+# ------------------------------------------------------------------ web app: analyzer, bundle, http
+
+def _prof(**kw):
+    base = {"windows": 200, "near_certain_share": 0.1, "near_certain_maker_share": np.nan, "entry_secs_left": 150.0,
+            "both_sides_frac": 0.0, "taker_share": 0.2}
+    base.update(kw)
+    return base
+
+
+def test_classify_order_and_type_a_split():
+    from pmclone.analyzer import classify, min_windows
+
+    assert min_windows(3) == 43 and min_windows(7) == 100
+    assert classify(_prof(windows=10), 3)["key"] == "occasional"
+    a_mk = classify(_prof(near_certain_share=0.9, near_certain_maker_share=0.8, entry_secs_left=20), 3)
+    assert a_mk["key"] == "A_maker" and "+0.84% per $" in a_mk["text"]           # base-rate numbers quoted
+    a_tk = classify(_prof(near_certain_share=0.9, near_certain_maker_share=0.1, entry_secs_left=-5), 3)
+    assert a_tk["key"] == "A_taker" and "no average edge" in a_tk["text"]
+    assert a_tk["evidence"]["median first fill"].startswith("5 s after close")
+    assert classify(_prof(entry_secs_left=250, both_sides_frac=0.6), 3)["key"] == "B"
+    assert classify(_prof(taker_share=0.9), 3)["key"] == "taker"
+    assert classify(_prof(), 3)["key"] == "other_maker"
+
+
+def test_verdict_thresholds():
+    from pmclone.analyzer import verdict
+
+    assert verdict(10, 1, 20)["key"] == "profit"
+    assert verdict(-10, -20, -1)["key"] == "loss"
+    v = verdict(-5, -20, 3)
+    assert v["key"] == "luck" and "slightly down" in v["text"].lower()
+    assert verdict(10, 1, 20, windows=10, need=43)["key"] == "luck"             # too few windows: never "beyond luck"
+    assert verdict(10, 1, 20, windows=100, need=43, losing_windows=0)["notes"]  # rare-loss caveat
+
+
+def test_percentiles_against_reference():
+    from pmclone.analyzer import percentiles
+
+    ref = pd.DataFrame({"pnl_per_window": np.arange(100.0), "roi": np.arange(100.0) / 100,
+                        "windows_per_day": np.arange(100.0)})
+    p = percentiles({"pnl_per_window": 49.5, "roi": 2.0, "windows_per_day": np.nan}, ref)
+    assert p["pnl_per_window"] == 50 and p["roi"] == 100 and np.isnan(p["windows_per_day"])
+
+
+def test_quick_profile_sources_add_up():
+    from pmclone.analyzer import quick_profile
+
+    mk = {0: Market("s0", 0, "c0", "u", "d", "Up", 0.05), 300: Market("s1", 300, "c1", "u", "d", "Down", 0.05)}
+    t = pd.DataFrame({"ts": [280, 290, 590], "window_ts": [0, 0, 300], "side": ["BUY", "BUY", "BUY"],
+                      "outcome": ["Up", "Down", "Down"], "price": [0.99, 0.4, 0.97], "size": [100.0, 10.0, 50.0],
+                      "taker": [False, True, False]})
+    t["usdc"] = t["size"] * t["price"]
+    t = analysis.add_fees(t, mk)
+    w = analysis.window_pnl(t, mk)
+    p = quick_profile(t, w, days=1, n_boot=200)
+    assert p["windows"] == 2 and p["entry_secs_left"] == pytest.approx(15)
+    for a, b in [("pnl_hedged", "pnl_directional"), ("pnl_typical_bets", "pnl_large_bets"),
+                 ("pnl_maker_windows", "pnl_taker_windows")]:
+        assert p[a] + p[b] == pytest.approx(p["pnl"])
+    assert p["near_certain_share"] == pytest.approx((99 + 48.5) / (99 + 4 + 48.5))
+
+
+def test_bundled_assets_are_anonymous():
+    import gzip
+    import re
+    from pmclone.insights import INSIGHTS, REFERENCE, load_insights, load_reference
+
+    text = INSIGHTS.read_text() + gzip.open(REFERENCE, "rt").read()
+    assert not re.search(r"0x[0-9a-fA-F]{8,}", text)
+    ref = load_reference()
+    assert set(ref.columns) == {"role", "pnl_per_window", "roi", "windows_per_day", "survivor"}
+    assert len(ref) == 3530 and ref["survivor"].sum() == 13
+    assert {r["id"] for r in load_insights()["survivors"]} == {f"S{i:02d}" for i in range(1, 14)}
+
+
+def test_rate_limit_and_cache_prune(tmp_path, monkeypatch):
+    import time as _t
+    from pmclone import http
+
+    rl = http.RateLimit(50)
+    t0 = _t.monotonic()
+    for _ in range(6):
+        rl.wait()
+    assert _t.monotonic() - t0 >= 5 / 50 * 0.9
+    monkeypatch.setattr(http, "CACHE_DIR", tmp_path)
+    for i in range(5):
+        (tmp_path / f"{i}.json").write_text("x" * 1000)
+        os.utime(tmp_path / f"{i}.json", (i, i))
+    assert http.prune_cache(0.0025) == 3                       # keeps the 2 newest files (2 KB)
+    assert sorted(f.name for f in tmp_path.glob("*.json")) == ["3.json", "4.json"]
