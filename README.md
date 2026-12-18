@@ -311,7 +311,9 @@ cancelled orders that never appear on-chain. Cloning makers properly needs a rec
 
 The study numbers ship as a small anonymised bundle, [pmclone/assets/](pmclone/assets/) (37 KB, no wallet ids or
 addresses), rebuilt with `pmclone bundle <study report> <base-rate report>`. The app limits itself to 5 API
-requests per second and 2 analyses at a time, caches results for 15 minutes, and keeps its disk cache under 300 MB.
+requests per second and 2 analyses at a time, caches results for 15 minutes, and keeps its own disk cache
+(`data/app_cache`, separate from the research cache in `data/cache`) under 300 MB. `pytest tests/test_app.py` drives all
+three tabs end to end with AppTest; `PMCLONE_NETWORK_TESTS=1` adds a live run of the Advanced tab.
 It deploys as is on Streamlit Community Cloud (main file `streamlit_app.py`).
 
 ## Quick start

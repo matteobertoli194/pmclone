@@ -27,6 +27,10 @@ ACCENT, SECOND, THIRD = "#0D9488", "#D97706", "#6366F1"    # validated categoric
 INK, MUTED, GRID = "#1F2937", "#6B7280", "#E5E7EB"
 VERDICT_STYLE = {"profit": ("#ECFDF5", "#047857", "✓"), "luck": ("#F3F4F6", "#374151", "≈"),
                  "loss": ("#FEF2F2", "#B91C1C", "✗")}
+# Session-state keys. Results must never share a key with a form or widget: Streamlit refuses to set a key
+# that a widget already owns (StreamlitWidgetAlreadyInstantiatedError).
+K_FORM_ANALYSE, K_FORM_CLONE = "form_analyse", "form_clone"
+K_RESULT_ANALYSIS, K_RESULT_CLONE = "result_analysis", "result_clone"
 MAX_CONCURRENT = 2
 CACHE_MB = 300
 RPS = 5
@@ -63,6 +67,7 @@ div[data-testid="stMetricValue"] {{font-size: 1.5rem;}}
 def _setup() -> threading.BoundedSemaphore:
     """Once per process: polite rate limit, bounded disk cache, at most MAX_CONCURRENT analyses at a time."""
     http.set_rate_limit(RPS)
+    http.use_app_cache()          # its own folder: pruning never touches the research cache in data/cache
     http.prune_cache(CACHE_MB)
     return threading.BoundedSemaphore(MAX_CONCURRENT)
 
@@ -217,17 +222,16 @@ def chart_percentiles(pct: dict, p: dict):
 
 def tab_analyse() -> None:
     sem = _setup()
-    with st.form("analyse", border=False):
+    with st.form(K_FORM_ANALYSE, border=False):
         c1, c2, c3 = st.columns([5, 2.2, 1.3], vertical_alignment="bottom")
-        query = c1.text_input("Trader", value=st.session_state.get("query", ""),
+        query = c1.text_input("Trader", key="analyse_query",
                               placeholder="Polymarket username, profile URL or 0x address")
-        days = c2.segmented_control("History", [3, 7], default=3,
+        days = c2.segmented_control("History", [3, 7], default=3, key="analyse_days",
                                     format_func=lambda d: f"{d} days" + (" (slower)" if d == 7 else ""))
-        go = c3.form_submit_button("Analyse", type="primary", width="stretch")
+        go = c3.form_submit_button("Analyse", type="primary", width="stretch", key="analyse_go")
     st.caption("Bitcoin Up or Down 5-minute markets only. Public data; nothing about you is stored.")
 
     if go and query.strip():
-        st.session_state["query"] = query.strip()
         bar = st.progress(0.0, "Waiting for a free slot…")
         if not sem.acquire(timeout=120):
             bar.empty()
@@ -235,22 +239,22 @@ def tab_analyse() -> None:
             return
         try:
             res = _analyse(query.strip(), int(days or 3), lambda f, m: bar.progress(min(max(f, 0.0), 1.0), m))
-            st.session_state["analysis"] = res
+            st.session_state[K_RESULT_ANALYSIS] = res
         except ValueError as e:
-            st.session_state.pop("analysis", None)
+            st.session_state.pop(K_RESULT_ANALYSIS, None)
             st.error(str(e))
         except (RuntimeError, OSError) as e:  # network / API trouble (http.get_json raises RuntimeError)
-            st.session_state.pop("analysis", None)
+            st.session_state.pop(K_RESULT_ANALYSIS, None)
             st.error(f"Polymarket's API did not answer as expected ({type(e).__name__}). Please try again shortly.")
         except Exception as e:
-            st.session_state.pop("analysis", None)
+            st.session_state.pop(K_RESULT_ANALYSIS, None)
             st.error(f"Unexpected error ({type(e).__name__}). Please report it on GitHub.")
             print(f"analyse failed: {type(e).__name__}: {e}", file=sys.stderr)
         finally:
             sem.release()
             bar.empty()
 
-    a = st.session_state.get("analysis")
+    a = st.session_state.get(K_RESULT_ANALYSIS)
     if a is None:
         _empty_state()
         return
@@ -414,12 +418,13 @@ def tab_advanced() -> None:
             "trade tape and Bitcoin's 1-second prices, so they take **several minutes**. In our study, clones copied "
             "*when* bots trade, but priced at what real takers paid, no clone of a profitable bot made money.")
     sem = _setup()
-    with st.form("clone", border=False):
+    with st.form(K_FORM_CLONE, border=False):
         c1, c2, c3 = st.columns([4, 1.4, 1.4], vertical_alignment="bottom")
-        wallet = c1.text_input("Trader to clone", placeholder="username, profile URL or 0x address")
-        days = c2.selectbox("Days", [1, 2, 3], index=2)
-        mode = c3.selectbox("Clone type", ["auto", "taker", "maker"])
-        go = st.form_submit_button("Train and test a clone", type="primary")
+        wallet = c1.text_input("Trader to clone", key="clone_wallet",
+                               placeholder="username, profile URL or 0x address")
+        days = c2.selectbox("Days", [1, 2, 3], index=2, key="clone_days")
+        mode = c3.selectbox("Clone type", ["auto", "taker", "maker"], key="clone_mode")
+        go = st.form_submit_button("Train and test a clone", type="primary", key="clone_go")
     if go and wallet.strip():
         from pmclone.pipeline import analyze
 
@@ -430,7 +435,7 @@ def tab_advanced() -> None:
             with st.status("Fetching data and training the clone…", expanded=True) as s:
                 res = analyze(wallet.strip(), days=days, mode=mode, workers=4, log=s.write)
                 s.update(label="Done", state="complete", expanded=False)
-            st.session_state["clone"] = res
+            st.session_state[K_RESULT_CLONE] = res
         except ValueError as e:
             st.error(str(e))
         except (RuntimeError, OSError) as e:
@@ -440,7 +445,7 @@ def tab_advanced() -> None:
             print(f"clone failed: {type(e).__name__}: {e}", file=sys.stderr)
         finally:
             sem.release()
-    res = st.session_state.get("clone")
+    res = st.session_state.get(K_RESULT_CLONE)
     if res is None:
         return
     from pmclone import report

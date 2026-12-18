@@ -14,21 +14,29 @@ import requests
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def _cache_dir() -> Path:
-    """PMCLONE_CACHE, else data/cache in the repo, else a temp folder if the repo is read-only."""
+def _cache_dir(name: str = "cache") -> Path:
+    """PMCLONE_CACHE, else data/<name> in the repo, else a temp folder if the repo is read-only."""
     if os.environ.get("PMCLONE_CACHE"):
         return Path(os.environ["PMCLONE_CACHE"])
-    d = ROOT / "data" / "cache"
+    d = ROOT / "data" / name
     try:
         d.mkdir(parents=True, exist_ok=True)
         (d / ".w").touch()
         return d
     except OSError:
         import tempfile
-        return Path(tempfile.gettempdir()) / "pmclone-cache"
+        return Path(tempfile.gettempdir()) / f"pmclone-{name}"
 
 
 CACHE_DIR = _cache_dir()
+
+
+def use_app_cache() -> Path:
+    """Switch this process to the web app's own cache (data/app_cache), so pruning it never touches the
+    CLI's research cache in data/cache. PMCLONE_CACHE, if set, still wins."""
+    global CACHE_DIR
+    CACHE_DIR = _cache_dir("app_cache")
+    return CACHE_DIR
 
 _local = threading.local()
 
@@ -60,7 +68,10 @@ def set_rate_limit(rps: float | None) -> None:
 
 
 def prune_cache(max_mb: float) -> int:
-    """Delete the oldest cache files until the cache is under `max_mb`. Returns files removed."""
+    """Delete the oldest cache files until the cache is under `max_mb`. Returns files removed.
+    Refuses to prune the CLI's research cache (data/cache): only the app cache or an explicit folder."""
+    if CACHE_DIR.resolve() == (ROOT / "data" / "cache").resolve():
+        raise RuntimeError("refusing to prune data/cache (the research cache); call use_app_cache() first")
     if not CACHE_DIR.exists():
         return 0
     files = sorted((f for f in CACHE_DIR.rglob("*.json")), key=lambda f: f.stat().st_mtime)
