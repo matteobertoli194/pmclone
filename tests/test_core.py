@@ -1,5 +1,6 @@
 """Offline unit tests on synthetic data (no network)."""
 import os
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -700,3 +701,21 @@ def test_rate_limit_and_cache_prune(tmp_path, monkeypatch):
         os.utime(tmp_path / f"{i}.json", (i, i))
     assert http.prune_cache(0.0025) == 3                       # keeps the 2 newest files (2 KB)
     assert sorted(f.name for f in tmp_path.glob("*.json")) == ["3.json", "4.json"]
+
+
+def test_fan_curves_and_chart(tmp_path):
+    from PIL import Image
+    from pmclone.fan import N_DAYS, chart, curves
+
+    rows = pd.DataFrame({"id": ["A1", "A1", "A2", "A3", "S"], "survivor_id": [None, None, None, None, "S05"],
+                         "day": [0, 2, 1, 4, 0], "pnl": [3.0, -3.0, 2.0, 0.0, 5.0],
+                         "volume": [100.0, 100.0, 50.0, 10.0, 100.0]})
+    sample, winners = curves(rows)
+    assert list(sample.index) == ["A1", "A2"] and list(winners) == ["S05"]   # A3 never moved: dropped
+    assert sample.shape[1] == N_DAYS + 1 and (sample[0] == 0).all()
+    sd = np.std([3.0, 0, -3.0] + [0.0] * (N_DAYS - 3), ddof=1)
+    a1 = sample.loc["A1"]
+    assert a1[1] == pytest.approx(3 / sd) and a1[2] == pytest.approx(3 / sd) and a1[3] == 0 and a1[N_DAYS] == 0
+    assert winners["S05"][N_DAYS] == pytest.approx(5 / np.std([5.0] + [0.0] * (N_DAYS - 1), ddof=1))
+    out = chart(sample, winners, tmp_path / "f.png", 1795121700)
+    assert Image.open(out).size == (1200, 1500)

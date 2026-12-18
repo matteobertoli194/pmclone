@@ -136,6 +136,13 @@ def cmd_bundle(a):
     return 0
 
 
+def cmd_fan(a):
+    from .fan import run
+
+    log(f"chart written: {run(a.report, a.out, n=a.n, workers=a.workers, log=log)}")
+    return 0
+
+
 def cmd_ui(a):
     app = Path(__file__).with_name("app.py")
     return subprocess.call([sys.executable, "-m", "streamlit", "run", str(app), "--server.headless", "false"])
@@ -144,7 +151,7 @@ def cmd_ui(a):
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     # backwards compatible: `pmclone 0x...` == `pmclone analyze 0x...`
-    if argv and argv[0] not in {"analyze", "scan", "batch", "profitable", "study", "baserate", "crosscheck", "bundle", "ui", "-h", "--help"}:
+    if argv and argv[0] not in {"analyze", "scan", "batch", "profitable", "study", "baserate", "crosscheck", "bundle", "fan", "ui", "-h", "--help"}:
         argv = ["analyze"] + argv
 
     ap = argparse.ArgumentParser(prog="pmclone", description="Analyse and clone Polymarket BTC 5-minute traders.")
@@ -244,6 +251,13 @@ def main(argv=None):
     bd.add_argument("study", type=Path, help="study report folder")
     bd.add_argument("baserate", type=Path, help="base-rate report folder")
     bd.set_defaults(fn=cmd_bundle)
+
+    fn = sub.add_parser("fan", help="cumulative return of sampled study wallets vs the survivors (LinkedIn chart)")
+    fn.add_argument("report", type=Path, help="reports/study_<stamp> folder")
+    fn.add_argument("--n", type=int, default=500, help="random study wallets to draw (default 500)")
+    fn.add_argument("--workers", type=int, default=6)
+    fn.add_argument("--out", type=Path, default=ROOT / "docs" / "hero_fan.png")
+    fn.set_defaults(fn=cmd_fan)
 
     ui = sub.add_parser("ui", help="launch the web app")
     ui.set_defaults(fn=cmd_ui)
